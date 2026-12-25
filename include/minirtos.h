@@ -1,0 +1,8 @@
+#ifndef MINIRTOS_H
+#define MINIRTOS_H
+
+#include "mr_config.h"
+#include "mr_err.h"
+#include "mr_types.h"
+
+#endif /* MINIRTOS_H */

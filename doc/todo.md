@@ -1,0 +1,130 @@
+# minirtos 开发任务拆解与进度追踪（TODO）
+
+本文档按“小步快跑、测试先行、每步沉淀原理笔记”的节奏拆解开发任务。每完成一步同步勾选对应条目，并在 [notes.md](notes.md) 中补充对应架构图与机制解析。
+
+---
+
+## 一、 第一版（Phase 1）里程碑总览
+
+| 步骤 | 模块主题 | 核心产出 | 当前状态 |
+|---|---|---|---|
+| **Step 1** | 工程底座、TCB 内存契约与队列原语 | CMake 双目标构建、92B TCB 布局、侵入式双链表、32 级位图、有序等待/防回绕延时原语 | **已完成** |
+| **Step 2** | 调度决策大脑、两级并发锁与任务生灭 | `mr_api.h`、双指针延迟切换协议、硬临界区/调度锁、`init/delete/exit/yield`、`host_test` 仿真桩 | **待展开（当前目标）** |
+| **Step 3** | Cortex-M4 硬件移植层与汇编上下文切换 | 64B 初始伪栈帧、`BASEPRI` 屏蔽、`SVC_Handler`、`PendSV_Handler`（含 `DYING` 切栈后清标） | 待开始 |
+| **Step 4** | `SysTick` 时基推进、时间片与延时闭环 | `mr_tick.c`、`mr_task_delay`、时间片递减轮转、32 位回绕延时单测、Cortex-M4 最小多任务跑通 | 待开始 |
+| **Step 5** | 统一等待底座、信号量与定长环形消息队列 | `mr_waitq.c`、`mr_sem.c`、`mr_mq.c` 及显式拆分的 `*_from_isr` 接口与边界单测 | 待开始 |
+| **Step 6** | 非递归互斥量与优先级继承状态机 | `mr_mutex.c`（有界链式提权、单任务持多锁逐级回退、等锁超时/被删动态降权）及反转对抗单测 | 待开始 |
+| **Step 7** | Cortex-M4 综合压测 Demo 与一期手册收口 | 高频中断发帧 + 流水线 + 锁对抗 + 全寄存器自检压测（百万次切换零差错）、`manual.md` / `porting.md` | 待开始 |
+
+---
+
+## 二、 已完成清单（Step 1）
+
+- [x] 部署 `CMakeLists.txt`、`cmake/arm-none-eabi-gcc.cmake` 与一键构建脚本 `build.ps1`（同时支持 Host MinGW 单测与 Cortex-M4 ARMGCC 交叉编译）
+- [x] 定义编译期配置 `include/mr_config.h` 与完备错误码 `include/mr_err.h`（含 `mr_err_str()`）
+- [x] 锁定 `mr_task_t` 92 字节零空洞布局（`sp` 钉死偏移 `0`、`exc_return` 偏移 `4` 预留 FPU 锚点、`uint64_t` 8B 栈对齐类型与声明宏）
+- [x] 实现侵入式循环双链表、32 级位图就绪队列（`CTZ` 硬件加速 + De Bruijn 纯 C99 兜底）、优先级有序 `mr_waitq` 与模 `2^32` 半空间防回绕 `tick_list` 原语
+- [x] 跑通 `test_s1_layout_list`（196 项断言全绿）并通过 Cortex-M4 `-Wall -Wextra -Werror -Wpedantic -Wconversion` 静态断言校验
+- [x] 绘制 13 张高清 PNG 架构/原理图落盘 `doc/images/`，完成根目录 [../README.md](../README.md)、[framework.md](framework.md)、编码宪法 [manual.md](manual.md)（含 `20B/24B/36B` IPC 零空洞布局、`652B` 内核 RAM 账本、十大全局不变式 `I1~I10` 与全套 API 契约矩阵）及 [notes.md](notes.md) 体系搭建
+
+---
+
+## 三、 当前聚焦拆解：Step 2｜调度决策大脑、两级并发锁与任务生灭
+
+> **本步目标**：不混入硬件汇编，先把 100% 纯 C99 的内核调度决策、两级锁与借用内存生灭状态机写完，通过 `port/host_test` 仿真层在 PC 上把所有正常路径与异常错误码测到零瑕疵。
+
+### 2.1 移植层窄接口补全（`port/mr_port.h`）
+- [ ] 定义参数化最小栈容量常量 `MR_PORT_MIN_STACK_BYTES`（涵盖 64B 上下文帧 + 8B 栈底哨兵 + 安全余量，预留二期 FPU 扩展位）
+- [ ] 声明中断屏蔽保存与恢复接口：`mr_port_irq_save(void)` / `mr_port_irq_restore(mr_irq_state_t state)`
+- [ ] 声明执行上下文判别接口：`mr_port_is_in_isr(void)`
+- [ ] 声明初始伪栈帧构造与切换触发接口：`mr_port_stack_init(...)`、`mr_port_start_first_task(void)`、`mr_port_yield(void)`
+
+### 2.2 第一批公开 API 契约头（`include/mr_api.h` 并聚合至 `include/minirtos.h`）
+- [ ] **内核控制与钩子**：`mr_kernel_init(void)`、`mr_kernel_start(void)`、`mr_kernel_get_state(void)`；注册致命故障回调 `mr_panic_hook_set(fn)`（涵盖栈溢出、持锁自删）与低功耗 `mr_idle_hook_set(fn)`（禁阻塞铁律）
+- [ ] **两级并发保护**：
+  - 硬临界区：`mr_irq_save(void)` / `mr_irq_restore(mr_irq_state_t state)`（局部变量保存恢复，与 `minibuf` `MB_CRIT_ENTER` 同构，线程与 ISR 通用）
+  - 调度器锁：`mr_sched_lock(void)` / `mr_sched_unlock(void)`（不关中断、仅推迟切换；锁定期间调任何阻塞接口一律同步拒绝返 `MR_ERR_STATE`；禁 ISR 调用）
+- [ ] **任务生命周期与调度**：
+  - `mr_task_init(tcb, name, entry, arg, prio, stack_buf, stack_bytes, time_slice)`
+  - `mr_task_delete(mr_task_t *task)`（**专职他删**：返回 `MR_OK` 瞬间内存即安全归还调用方）
+  - `mr_task_exit(void)`（**专职自删**：主动退出当前任务，经 `DYING` 态由切换层安全释放）
+  - `mr_task_yield(void)`（主动让出处理器给同优先级伙伴任务）
+  - 查询与诊断：`mr_task_self(void)`、`mr_task_get_state(const mr_task_t *task)`、`mr_task_check_stack_canary(const mr_task_t *task)`
+
+### 2.3 内核全局实例、内置 Idle 与调度器锁（`src/mr_internal.h` + `src/mr_kernel.c`）
+- [ ] 定义内核生命周期枚举（`MR_KERNEL_UNINIT` / `MR_KERNEL_INITED` / `MR_KERNEL_RUNNING`）
+- [ ] 定义导出给汇编切换层的双全局指针：`g_mr_curr_tcb`（当前占据硬件栈的任务）与 `g_mr_next_tcb`（仲裁选出的目标任务）
+- [ ] 定义内核全局队列与锁状态：`g_mr_readyq`、`g_mr_tick_list`、`g_mr_all_tasks`、`g_mr_sched_lock_nest`、`g_mr_need_resched`
+- [ ] 实现内置静态 `Idle` 任务（独占最低优先级 `31`，栈支持 `MR_CFG_ATTR_IDLE_STACK` 段修饰），在 `mr_kernel_init()` 中自动初始化就绪
+- [ ] 实现 `mr_sched_lock()` / `mr_sched_unlock()`：拦截 ISR 误调（返 `MR_ERR_ISR_CTX`），最外层解锁归零时若 `g_mr_need_resched` 为真则当场兑现一次抢占切换
+
+### 2.4 双指针调度大脑与任务生灭状态机（`src/mr_sched.c`）
+- [ ] **双指针仲裁原语 `mr_sched_reschedule()`**：
+  - `O(1)` 取出最高优队首赋给 `g_mr_next_tcb`（**绝不在 C 决策侧提前篡改 `g_mr_curr_tcb`**，兼容异步 `PendSV` 真正触发前被高优 ISR 多次刷新 `g_mr_next_tcb`）
+  - 若调度器处于锁定态则置 `g_mr_need_resched = true`；否则当 `next != curr` 时调用 `mr_port_yield()`
+- [ ] **上下文切换完成交接函数 `mr_sched_switch_context()`**（供 `PendSV` 或 Host 仿真桩在切栈点调用）：
+  - 可选校验切出任务的栈底 `0xDEADBEEFCAFEBABE` 哨兵
+  - 处理旧任务状态：若为 `DYING`（自删），在栈已切离的时间点清零 `old->magic = 0` 并置 `TERMINATED`；若仍为 `RUNNING` 则回退为 `READY`
+  - 完成交接 `g_mr_curr_tcb = g_mr_next_tcb` 并将新任务状态置为 `RUNNING`
+- [ ] **`mr_task_init()` 五道防线实现**：
+  1. 拦截 ISR 上下文调用（返 `MR_ERR_ISR_CTX`）与内核未初始化状态（返 `MR_ERR_STATE`）
+  2. 校验基础参数（空指针、用户优先级必须 `<= 30`，越界返 `MR_ERR_INVAL`；`time_slice == 0` 时回退默认时间片宏）
+  3. 活任务防覆盖：`magic == MR_TASK_MAGIC_ALIVE` 时遍历 `g_mr_all_tasks` 二次确认，真活任务返 `MR_ERR_BUSY`，脏内存随机撞车安全放行
+  4. 严格对齐与容量校验：`stack_buf` 首地址或 `stack_bytes` 非 8 字节对齐返 `MR_ERR_ALIGN`；小于 `MR_PORT_MIN_STACK_BYTES` 返 `MR_ERR_SIZE`
+  5. 写栈底魔数哨兵、调用 `mr_port_stack_init()`、挂入 `g_mr_all_tasks` 与 `g_mr_readyq`，若内核已运行且优先级更高则立即触发抢占
+- [ ] **`mr_task_delete()`（专职他删）实现**：
+  - 拦截 ISR 调用（`MR_ERR_ISR_CTX`）、空指针或禁删 `Idle`（`MR_ERR_INVAL`）、目标未存活或处于 `DYING`（`MR_ERR_STATE`）
+  - 拦截传入 `curr` 自身或正持有互斥量的任务（返 `MR_ERR_BUSY`，物理杜绝调用方在自身运行栈上误调 `free`）
+  - 摘除 `sched_node` / `timer_node` / `all_node`，清零 `magic = 0`、置 `TERMINATED`
+- [ ] **`mr_task_exit()` 与退出跳板实现（专职自删）**：
+  - 摘除就绪表与 `g_mr_all_tasks` 节点，状态置为 `DYING`（保留 `magic` 直至切栈完成），触发 `mr_sched_reschedule()`
+- [ ] **`mr_task_yield()` 实现**：
+  - 拦截 ISR 调用与调度锁锁定态；同级就绪链左旋 `mr_readyq_rotate`、重置 `slice_rem` 并重调度
+
+### 2.5 宿主机仿真移植层与双目标编译适配（`port/host_test/` & `port/cortex_m4/`）
+- [ ] 编写 `port/host_test/mr_port_host.c`（及测试辅助控制头 `mr_port_host.h`）：支持模拟中断开关计数、模拟进出 ISR 上下文、支持**即时切换**与**延迟 PendSV（模拟多次抢占合并）**两种测试驱动模式
+- [ ] 编写 `port/cortex_m4/mr_port_cm4_stub.c` 最小编译占位桩（Step 3 替换为真实 `BASEPRI` 与汇编），确保 Step 2 阶段 `.\build.ps1 -Target all` 双目标继续 100% 零警告构建通过
+
+### 2.6 Step 2 单元测试与原理笔记沉淀
+- [ ] 在 `MR_CFG_CHECK_LEVEL >= 2` 下实现初版 `mr_debug_verify_invariants()`（覆盖调度与生命周期不变式 `I1 ~ I5`，Step 4~6 逐步扩充至 `I10`）
+- [ ] 编写并跑通 `tests/host/test_s2_sched_lifecycle.c`：
+  - 用例 1：内核初始化、内置 Idle 兜底与 `mr_kernel_start()` 首任务切入
+  - 用例 2：多优先级抢占，以及“关中断/ISR 期间连续唤醒多个高优任务，延迟 PendSV 合并只切一次最高优”验证
+  - 用例 3：`mr_sched_lock()` 嵌套期间唤醒高优任务不切换，最外层 `unlock()` 瞬间补发抢占
+  - 用例 4：同优先级 3 任务 `mr_task_yield()` 轮转次序验证
+  - 用例 5：全 `0xA5` 脏内存及伪造 `magic` 脏内存 `mr_task_init` 放行 vs 活任务二次 `init` 返回 `MR_ERR_BUSY`
+  - 用例 6：他删立即原地复用 TCB/栈 vs 自删 `DYING` 在切换前拒绝重用、切换完成后安全原地重用
+  - 用例 7：栈未 8B 对齐（`MR_ERR_ALIGN`）、栈过小（`MR_ERR_SIZE`）、删自身/删 Idle/ISR 误调等错误码全覆盖
+  - 用例 8：故意踩坏 `stack_base[0]` 验证 `mr_task_check_stack_canary()` 检测告警
+- [ ] 绘制 Step 2 高清 PNG 原理图存入 `doc/images/` 并更新 [notes.md](notes.md)（双指针延迟切换时序图 + 他删/自删内存归还边界图）
+
+---
+
+## 四、 第一版后续待办概要（Step 3 ~ Step 7，进入对应阶段前再展开细项）
+
+- **Step 3（Cortex-M4 硬件移植与独立 `.S` 汇编）**：
+  - [ ] 实现 64B 初始伪栈帧 `mr_port_stack_init`（高 32B：`xPSR=0x01000000`、`PC=entry`、`LR=exit_trampoline`、`R0=arg`；低 32B：`R4~R11`）
+  - [ ] 实现 `static inline` 硬临界区 `BASEPRI` 屏蔽（按 `MR_CFG_BASEPRI_MASK` 左移高 4 位 + `ISB` 屏障）与 `IPSR` 上下文检测；线程态 `PENDSVSET` 触发配 `DSB + ISB`
+  - [ ] 启动前强制写 `SCB->SHPR3` 将 `PendSV` / `SysTick` 设为 `0xFF` 最低优；在独立 `mr_port_asm.S` 实现 `SVC_Handler`（重置 `MSP` 回收 `main` 栈、`CONTROL=0x02` 切 `PSP` 并强清 `FPCA=0` + `ISB`、显式加载 `first_tcb->exc_return` 返回）
+  - [ ] 在 `mr_port_asm.S` 实现 `PendSV_Handler`（入口锁 `BASEPRI` 原子事务、`DYING` 自删跳过压栈并在切离 `PSP` 后清 `magic`、栈底哨兵校验、预埋 `#if MR_CFG_ENABLE_FPU` 的 6 条 `S16~S31` 惰性接力指令槽位）
+- **Step 4（`SysTick` 时基与延时闭环）**：
+  - [ ] 公开 `mr_tick_isr(void)`（解耦 `SysTick_Handler` 方便与 `HAL_IncTick` 共存，未 `RUNNING` 前安全早退）及 `MR_MS_TO_TICKS_AT_LEAST(ms)` 保底换算宏
+  - [ ] 实现表头 `O(1)` 到期唤醒、时间片递减轮转与 `mr_task_delay()`（拦截 `sched_lock > 0` 返 `MR_ERR_STATE`）
+  - [ ] 完成 Host 跨 `0xFFFFFFFF -> 0` 回绕单测与 Cortex-M4 板级/仿真多任务切换延时跑通
+- **Step 5（等待队列、信号量与双向阻塞/紧急插队消息队列）**：
+  - [ ] 实现 `mr_waitq`，并为 `sem` / `mutex` / `mq` 统一加入 `32-bit magic` 校验与克制销毁 `mr_*_deinit()`（有等待者或持锁时返 `MR_ERR_BUSY`）
+  - [ ] 实现计数信号量 `mr_sem`（`init` / `deinit` / `take` / `give` / `give_from_isr`）
+  - [ ] 实现定长环形缓冲消息队列 `mr_mq`：配 `recv_waitq` + `send_waitq` 支持线程态双向阻塞背压与阻塞直拷；实现 **`mr_mq_send_urgent` / `mr_mq_send_urgent_from_isr`**（`head` 逆退 `O(1)` 抢占队头 + 满队列阻塞 `MR_TF_MQ_URGENT` 保序）
+- **Step 6（非递归互斥量与优先级继承）**：
+  - [ ] 实现统一优先级更新原语 `mr_task_update_eff_prio()`（含阻塞在 `mr_waitq` 中任务的动态摘链重排；一期不开放外部 `mr_task_prio_set`）
+  - [ ] 实现 `mr_mutex` 优先级继承（上限 8 层链式传递、持多锁逐级回退、等待者超时/被他删动态降权）与反转对抗单测
+- **Step 7（综合压测与手册定稿）**：
+  - [ ] 完成 Cortex-M4 高频中断流水线 + 锁对抗 + 全寄存器自检压测 Demo（百万次切换零失误）并编写 `manual.md` / `porting.md`
+
+---
+
+## 五、 远期演进池（Phase 2 & Phase 3 Backlog）
+
+- [ ] **Phase 2 原语扩展**：事件标志组（`mr_event`）、软件定时器（`mr_timer`）、轻量任务通知
+- [ ] **Phase 2 硬件与可观测性**：Cortex-M4F FPU 惰性压栈（激活 TCB `exc_return` 锚点）、全任务栈高水位扫描、CPU 占用率统计、Trace 钩子
+- [ ] **Phase 3 生态联动**：编写 `glue/minibuf/mb_port_minirtos.c`，跑通 `minirtos + minibuf` 零拷贝收发包协议栈 Demo
