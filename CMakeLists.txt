@@ -19,14 +19,20 @@ set(MR_WARN_FLAGS -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wstric
 
 set(MR_CORE_SOURCES
     src/mr_kernel.c
+    src/mr_sched.c
 )
 
 if(MR_PORT STREQUAL "cortex_m4")
     enable_language(ASM)
-    # Cortex-M4 port sources (.c / .S) will be added in Step 3
+    # Step 2 uses a minimal compile stub; Step 3 replaces it with real BASEPRI + .S asm
+    list(APPEND MR_CORE_SOURCES
+        port/cortex_m4/mr_port_cm4_stub.c
+    )
     set(MR_PORT_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/port")
 elseif(MR_PORT STREQUAL "host_test")
-    # Host simulation port sources will be added in Step 2
+    list(APPEND MR_CORE_SOURCES
+        port/host_test/mr_port_host.c
+    )
     set(MR_PORT_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/port")
 else()
     message(FATAL_ERROR "Unsupported MR_PORT='${MR_PORT}'")
@@ -50,6 +56,35 @@ if(MR_PORT STREQUAL "host_test")
     target_link_libraries(test_s1_layout_list PRIVATE minirtos)
     target_include_directories(test_s1_layout_list PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_options(test_s1_layout_list PRIVATE ${MR_WARN_FLAGS})
-
     add_test(NAME test_s1_layout_list COMMAND test_s1_layout_list)
+
+    add_executable(test_s2a_core_locks tests/host/test_s2a_core_locks.c)
+    target_link_libraries(test_s2a_core_locks PRIVATE minirtos)
+    target_include_directories(test_s2a_core_locks
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/port/host_test"
+    )
+    target_compile_options(test_s2a_core_locks PRIVATE ${MR_WARN_FLAGS})
+    add_test(NAME test_s2a_core_locks COMMAND test_s2a_core_locks)
+
+    add_executable(test_s2b_sched_idle tests/host/test_s2b_sched_idle.c)
+    target_link_libraries(test_s2b_sched_idle PRIVATE minirtos)
+    target_include_directories(test_s2b_sched_idle
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/port/host_test"
+    )
+    target_compile_options(test_s2b_sched_idle PRIVATE ${MR_WARN_FLAGS})
+    add_test(NAME test_s2b_sched_idle COMMAND test_s2b_sched_idle)
+
+    add_executable(test_s2c_task_init_del tests/host/test_s2c_task_init_del.c)
+    target_link_libraries(test_s2c_task_init_del PRIVATE minirtos)
+    target_include_directories(test_s2c_task_init_del
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/port/host_test"
+    )
+    target_compile_options(test_s2c_task_init_del PRIVATE ${MR_WARN_FLAGS})
+    add_test(NAME test_s2c_task_init_del COMMAND test_s2c_task_init_del)
 endif()

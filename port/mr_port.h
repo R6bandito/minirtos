@@ -1,16 +1,35 @@
 #ifndef MR_PORT_H
 #define MR_PORT_H
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+
+#include "mr_config.h"
 #include "mr_types.h"
 
 /*
  * Narrow hardware/simulation port contract required by the minirtos C99 kernel.
- * Step 1 introduces bit-scan acceleration (CTZ); interrupt masking and context
- * switch hooks are completed in Step 2 (host_test) and Step 3 (cortex_m4).
+ *   - host_test : port/host_test/mr_port_host.c (Step 2 pure-C99 simulator)
+ *   - cortex_m4 : Step 2 compile stub -> Step 3 real BASEPRI + mr_port_asm.S
  */
 
 typedef uint32_t mr_irq_state_t;
+
+/*
+ * Minimum aligned stack size enforced by mr_task_init().
+ *   - Soft-float (Phase 1): 8B canary + 64B basic frame + 56B margin = 128B
+ *   - Hardware FPU (Phase 2): 8B canary + 200B extended frame + 56B margin = 264B
+ */
+#if (MR_CFG_ENABLE_FPU != 0)
+#define MR_PORT_MIN_STACK_BYTES     264u
+#else
+#define MR_PORT_MIN_STACK_BYTES     128u
+#endif
+
+/* ==========================================================================
+ * 1. Bit-Scan Acceleration (O(1) Ready Bitmap Lookup)
+ * ========================================================================== */
 
 /*
  * Pure C99 De Bruijn O(1) Count-Trailing-Zeros fallback for non-GCC compilers
@@ -42,5 +61,34 @@ static inline uint8_t mr_port_ctz32(uint32_t x)
     return mr_ctz32_sw(x);
 #endif
 }
+
+/* ==========================================================================
+ * 2. Interrupt Masking, Context Detection & Switching Hooks
+ * ========================================================================== */
+
+/* Mask RTOS-managed interrupts (BASEPRI on Cortex-M4) and return prior mask. */
+mr_irq_state_t mr_port_irq_save(void);
+
+/* Restore interrupt mask previously returned by mr_port_irq_save(). */
+void           mr_port_irq_restore(mr_irq_state_t state);
+
+/* Return true when executing inside an ISR/exception handler (IPSR != 0). */
+bool           mr_port_is_in_isr(void);
+
+/* Build initial fake exception + software frame at top of 8B-aligned stack. */
+void          *mr_port_stack_init(mr_stack_elem_t *stack_base,
+                                  size_t           stack_bytes,
+                                  mr_task_fn_t     entry,
+                                  void            *arg,
+                                  void           (*exit_trampoline)(void));
+
+/* Start executing the first selected task (`g_mr_curr_tcb`). */
+void           mr_port_start_first_task(void);
+
+/* Request an asynchronous context switch (sets PENDSVSET on Cortex-M4). */
+void           mr_port_yield(void);
+
+/* Halt execution on unrecoverable kernel panic (host_test records & returns). */
+void           mr_port_halt(void);
 
 #endif /* MR_PORT_H */

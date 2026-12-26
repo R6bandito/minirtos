@@ -22,6 +22,21 @@ function Invoke-HostBuildAndTest([string]$OnlyStep) {
         Write-Host "[RUN] $Exe"
         & $Exe | Out-Host
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } elseif ($OnlyStep -eq "2a") {
+        $Exe = Join-Path $HostBuildDir "test_s2a_core_locks.exe"
+        Write-Host "[RUN] $Exe"
+        & $Exe | Out-Host
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } elseif ($OnlyStep -eq "2b") {
+        $Exe = Join-Path $HostBuildDir "test_s2b_sched_idle.exe"
+        Write-Host "[RUN] $Exe"
+        & $Exe | Out-Host
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } elseif ($OnlyStep -eq "2c") {
+        $Exe = Join-Path $HostBuildDir "test_s2c_task_init_del.exe"
+        Write-Host "[RUN] $Exe"
+        & $Exe | Out-Host
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } else {
         Write-Host "[TEST] Running CTest suite ..."
         & ctest --test-dir $HostBuildDir --output-on-failure | Out-Host

@@ -101,6 +101,9 @@ Cortex-M4 拥有极其精妙的硬件中断控制器（NVIC），`minirtos` 的�
 - **顺理成章砍掉 FreeRTOS 的 `pxHigherPriorityTaskWoken` 尾巴参数**：
   - FreeRTOS 之所以让用户在每个 `xQueueSendFromISR(..., &woken)` 末尾手动调 `portYIELD_FROM_ISR(woken)`，是为了兼容没有 `PendSV` 异步尾链的上古 8/16 位单片机。
   - 在 `minirtos` 中，所有 `*_from_isr()` 接口一旦唤醒了更高优任务，**内核内部直接写 `PENDSVSET`** 即可——硬件自动推迟并合并到最外层 ISR 退出时切换，公开 API 清爽直接，零漏写风险。
+- **防同优先级饥饿的时间片保留铁律**：
+  - 新建或从阻塞唤醒的任务统一挂入同优先级队列**队尾（`insert_tail`）**，不无故打断正在运行的同级伙伴；
+  - 当正在运行的任务 `A`（例如配额 `10` 拍，刚运行 `3` 拍还剩 `slice_rem = 7`）被高优先级任务短暂抢占、随后高优任务阻塞又切回 `A` 时，**`A` 保留在原级队首且严格保留 `slice_rem = 7` 继续倒扣（严禁重置回 `10`）**——否则一旦系统中存在高频短周期高优任务，同优队首任务的时间片将被无限续杯，导致排在队尾的同级伙伴永久饥饿（完整 7 类调度事件行为表见 [manual.md](manual.md#32-同优先级入队位置与防饥饿时间片slice_rem状态机)）。
 
 ---
 
@@ -303,3 +306,218 @@ if (task->eff_prio < cur->eff_prio) {
 当任务执行带超时的同步等待（如 `sem_take(&sem, 100)`）时，`sched_node` 与 `timer_node` 双线协同及两路唤醒（提前到达 vs 超时到期）的对称摘链流程如下：
 
 ![Step 1：带超时 IPC 等待的双链协同与唤醒竞态收敛](images/s1_dual_list_timeout.png)
+
+---
+
+## 第三篇｜Step 2-A 实录：内核心脏、系统钩子、两级并发锁与宿主机仿真桩
+
+对应源码：[mr_port.h](../port/mr_port.h)、[mr_api.h](../include/mr_api.h)、[mr_kernel.c](../src/mr_kernel.c)、[mr_port_host.c](../port/host_test/mr_port_host.c)、[mr_port_cm4_stub.c](../port/cortex_m4/mr_port_cm4_stub.c)、[test_s2a_core_locks.c](../tests/host/test_s2a_core_locks.c)
+
+本刀在不引入汇编切栈的前提下，先立起内核的“心跳底座”——包括全局控制变量、运行时系统钩子、两级并发保护机制以及 1:1 模拟 Cortex-M4 `BASEPRI` 与尾链行为的纯 C99 宿主机仿真桩（**72/72 断言全绿**）。
+
+![Step 2-A：两级并发锁嵌套机制、系统钩子与宿主机延迟 PendSV 仿真模型](images/s2a_locks_hooks_flow.png)
+
+---
+
+### 1. 系统钩子注册 API 与 `mr_panic()` 冻现场三步铁律
+
+| API | 触发时机 | 典型应用层职责 |
+|---|---|---|
+| `mr_panic_hook_set(hook)` | 发生无法靠返回 `mr_err_t` 挽救的致命故障（栈底哨兵被踩烂、持锁自删/函数 `return`、不变式审计失败） | 写备份寄存器/Flash 故障日志、关断功率管保护、调用 `NVIC_SystemReset()`；传 `NULL` 还原默认停机 |
+| `mr_idle_hook_set(hook)` | 所有用户任务（`0..30`）均阻塞，CPU 落入独占 `31` 级的内置 Idle 任务空转时 | 执行 `__WFI()` 低功耗休眠、喂看门狗、空闲统计；**铁律严禁在回调内调任何阻塞 API** |
+
+#### 三个关键实现细节
+
+1. **为什么用“运行时函数指针”而不用固定强符号 / `__weak`？**
+   - 强符号迫使用户一旦开宏就必须定义，且运行期无法动态切换或卸载；
+   - 运行时函数指针在宿主机单元测试中尤为干净：每条测试用例可独立挂载 `spy_panic_hook` 断言故障码，测完传 `NULL` 还原，零耦合干扰。
+2. **为什么指针赋值就 1 行也要包 `mr_irq_save / restore`？**
+   - 防止赋值瞬间与异步中断/上下文切换发生读写竞态，并充当编译器内存屏障；本身只有 1 条存储指令，开销仅几纳秒。
+3. **`mr_panic()` 严格执行「① 关中断冻现场 → ② 调用户钩子 → ③ 兜底 `mr_port_halt()`」**：
+   - 第一行调 `(void)mr_port_irq_save()` 且**刻意不 `restore`**——此时栈或链表可能已损坏，绝不能让 `SysTick` / `PendSV` 再进来二次破坏现场；
+   - 若用户钩子未复位芯片而意外返回（或未注册钩子），最后强制落入 `mr_port_halt()`（Cortex-M4 死循环保现场；`host_test` 计数返回以便测试断言）。
+
+---
+
+### 2. 两级并发保护：`mr_irq_save/restore` vs `mr_sched_lock/unlock`
+
+#### 2.1 Level 1 硬临界区（局部变量保存恢复，无全局计数器）
+
+- 函数签名：`mr_irq_state_t mr_irq_save(void)` / `void mr_irq_restore(mr_irq_state_t state)`（与 `minibuf` 的 `MB_CRIT_ENTER(state)` 原型 100% 同构）。
+- 嵌套过程完全靠**调用方栈上的局部变量**自然保存上一层屏蔽状态：
+  - 外层 `s1 = save()` 读出 `0x00` 并把 `BASEPRI` 抬到 `0x50`；
+  - 内层 `s2 = save()` 读出 `0x50` 并维持 `0x50`；
+  - 内层 `restore(s2)` 写回 `0x50`（**保持关中断**）；
+  - 最外层 `restore(s1)` 写回 `0x00`（真正放开中断并触发期间挂起的 `PendSV`）。
+
+#### 2.2 Level 2 调度器锁（冻结切换但保持开中断 + 嵌套计数 + 欠账补发）
+
+- 等价于 FreeRTOS 的 `vTaskSuspendAll() / xTaskResumeAll()` 或 RT-Thread 的 `rt_enter_critical() / rt_exit_critical()`。
+- 靠一对全局状态协作：
+  1. **`g_mr_sched_lock_nest`**：每次 `lock` 加 `1`（满 `UINT32_MAX` 防溢出报错），每次 `unlock` 减 `1`（为 `0` 还调 `unlock` 返 `MR_ERR_STATE` 防下溢），嵌套路径为 **`0 -> 1 -> 2 -> 1 -> 0`**；
+  2. **`g_mr_need_resched`**：冻结期间外设中断与 `SysTick` 全速运行，若唤醒了更高优任务仅刷新 `g_mr_next_tcb` 并置 `true` 记账，**只有最外层 `unlock` 归 `0` 那一刻才清账并调 `mr_port_yield()` 补发切换**。
+- **高频疑问解答：为什么调度锁号称“不关中断”，源码里却调用了 `mr_port_irq_save()`？**
+  - 硬临界区**仅包裹 `nest++` / `nest--` 及检查 `need_resched` 这 3~4 条指令（< 50ns）**，防止进出瞬间被 ISR 撕裂状态；紧接着就 `restore` 开中断——因此夹在 `mr_sched_lock()` 与 `mr_sched_unlock()` 之间的长耗时业务代码期间，**硬件中断始终 100% 开启**。
+- **上下文防线**：启动前（`UNINIT`/`INITED`）调返回 `MR_ERR_STATE`，中断内误调返回 `MR_ERR_ISR_CTX`。
+
+---
+
+### 3. `port/host_test` 纯 C99 单步仿真桩的 1:1 硬件映射
+
+`port/host_test/mr_port_host.c` 不依赖 Win32 线程或 Fiber，只用 4 个静态模拟寄存器就精确还原了 Cortex-M4 的异步 `PendSV` 尾链语义：
+
+- **放行门四条件（`host_maybe_flush_pendsv`）**：`mr_port_yield()` 只置 `s_sim_pendsv_pend = true`，仅当 `pend == true && in_isr == false && irq_mask == 0 && defer_pendsv == false` 时才调用 `mr_sched_switch_context()`；
+- **三大自然触发点**：`mr_port_irq_restore(0)` 解除屏蔽时、最外层 `mr_host_set_in_isr(false)` 退出中断时、以及测试代码显式调用 `mr_host_flush_pendsv()` 时；
+- **白盒验证收益**：在 Step 2-A 单测中已经直接验证了**“外层 UART ISR 刷 `next = t_mid` + 嵌套 DMA ISR 刷 `next = t_high` → `switch_count` 全程为 `0` → 退出 ISR 后仅执行 1 次切换直达 `t_high`”**。
+
+> **进度衔接**：Step 2-A 中 `mr_sched_switch_context()` 暂为 `g_mr_curr_tcb = g_mr_next_tcb` 占位实现；下一刀（Step 2-B）将其正式迁入 `src/mr_sched.c`，补齐栈底哨兵校验、`DYING` 清标归还、内置 `31` 级 `Idle` 任务以及 `mr_kernel_init / start`。
+
+---
+
+## 第四篇｜Step 2-B 实录：双指针调度大脑、RAM 实测与两个经典内核 C 惯用法
+
+对应源码：[mr_sched.c](../src/mr_sched.c)、[mr_internal.h](../src/mr_internal.h)、[mr_kernel.c](../src/mr_kernel.c)、[test_s2b_sched_idle.c](../tests/host/test_s2b_sched_idle.c)
+
+![Step 2-B 调度核心实测与两个经典内核 C 惯用法精解](images/s2b_sched_and_container_of.png)
+
+---
+
+### 1. Step 2-B 核心机制与 Cortex-M4 实测足迹
+
+- **决策与执行彻底分离**：
+  - `mr_sched_reschedule()`（决策侧）：`INITED` 态早退；`RUNNING` 态从就绪位图 `O(1)` 算出最高优队首并刷新 `g_mr_next_tcb`。锁调度期间用 **`g_mr_need_resched = (top != g_mr_curr_tcb)`** 记账——若高优任务在解锁前又阻塞/删除导致最高优退回 `curr`，**陈旧欠账自动清零**，解锁零无效切换。
+  - `mr_sched_switch_context()`（执行侧）：检查旧任务栈底 8B 魔数哨兵；若为 `DYING`（此时硬件 `PSP` 已切离旧栈）则清 `magic = 0` 并置 `TERMINATED`；若为 `RUNNING` 则回退 `READY` 且**保留剩余 `slice_rem` 防同级饥饿**；最后完成唯一合法的 `g_mr_curr_tcb = new_tcb`。
+- **内置 `31` 级 Idle 任务与 `arm-none-eabi-size` 实测**：
+  - `mr_kernel.c.obj`：`.bss = 302 B`（就绪表 `260B` + 双链头 `16B` + 标量 `26B`）；
+  - `mr_sched.c.obj`：`.bss = 348 B`（Idle TCB `92B` + 默认 Idle 栈 `256B`）；
+  - **内核全局固定总 `.bss` 实测 `650 Bytes`（`.data = 0 B`，`.text ≈ 2.2 KB`）**，与手册 `652B` 预算高度吻合。
+- **验证结果**：CTest 3/3 全部通过（新增 `test_s2b_sched_idle` **75/75 断言全绿**）。
+
+---
+
+### 2. C 内核惯用法 1：为什么 `.h` 里直接写 `static inline` 实现？
+
+如果把**普通函数体**直接写进 `.h`，当两个 `.c` 文件同时 `#include` 时，两个 `.o` 都会导出同名全局符号，链接器会直接报 `multiple definition` 错误。
+
+而在 [mr_internal.h](../src/mr_internal.h) 和 [mr_port.h](../port/mr_port.h) 里写的是 **`static inline`**：
+- **`static`**：将函数作用域限制在**当前这一个 `.c` 文件内部**，多文件各自拥有私有副本，链接绝不冲突；
+- **`inline`**：建议编译器把函数体**直接展开贴进调用处**，省掉 `bl` 跳转、压栈与返回指令开销；
+- **全面优于宏**：保留完整的 C99 形参类型检查，不会出现宏参数多次求值的隐藏 Bug。
+
+**放置分工口诀**：
+- **3~15 行的热路径小原语**（链表增删、位图 `CTZ`、防回绕时间比较）→ 放 **内部 `.h`** 做 `static inline`；
+- **状态机、长函数、对外 API 或供汇编跳转的函数**（`mr_kernel_init`、`mr_sched_reschedule`）→ 放 **`.c`**。
+
+---
+
+### 3. C 内核惯用法 2：`MR_CONTAINER_OF(ptr, type, member)` 倒推宏
+
+```c
+#define MR_CONTAINER_OF(ptr, type, member) \
+    ((type *)((char *)(ptr) - offsetof(type, member)))
+```
+
+- **用途**：Linux 内核经典的 `container_of` 宏——**已知结构体里某个成员的地址 `ptr`，0 运行时开销倒推出外层完整结构体的首地址**。
+- **真实算例**：从就绪表 `lists[10]` 取出的 `ptr` 指向 `mr_task_t` 内部的 `sched_node`（Cortex-M4 偏移 `0x3C = 60B`）。若某任务 TCB 首地址为 `0x2000_1000`，则 `ptr = 0x2000_103C`，减去 `60` 即回到 `0x2000_1000`。
+- **逐段拆解**：
+  1. `offsetof(type, member)`（`<stddef.h>`）：**编译期常数**，零运行时计算；
+  2. **`(char *)(ptr)`（关键强转！）**：C 指针减法按“所指类型字节大小”为步长。若不先强转成步长 1 字节的 `char *`，对 8 字节的 `mr_list_node_t *` 减 `60` 会实际往前跳 `60 × 8 = 480` 字节，当场飞出内存！
+  3. `(type *)(...)`：转回外层结构体指针（如 `mr_task_t *`）。
+- **唯一前提**：调用方必须确保 `ptr` 的确是嵌在 `type` 结构体内的 `member` 成员地址。
+
+---
+
+## 第五篇｜Step 2 源码精读 Q&A：交接金丝雀、左旋轮转、头尾插与有序等待链
+
+对应源码：[mr_sched.c](../src/mr_sched.c)、[mr_internal.h](../src/mr_internal.h)、[mr_config.h](../include/mr_config.h)
+
+![Step 2 源码精读图解：栈底金丝雀、左旋轮转、头尾插策略与有序等待链](images/s2b_primitives_qa.png)
+
+---
+
+### 1. `mr_sched_switch_context()` 与 `MR_CFG_CHECK_STACK_CANARY`（金丝雀）
+
+`mr_sched_switch_context()` 是新旧任务真正交接工位的执行函数（`mr_sched_reschedule()` 只负责算出“下一个让谁上”）。
+
+- **金丝雀（Canary）典故与原理**：借用矿井下放金丝雀检测毒气的比喻，作为极简 **`O(1)` 栈溢出报警器**（等价 FreeRTOS `configCHECK_FOR_STACK_OVERFLOW == 1`）：
+  1. **埋哨兵**：任务初始化时在满递减栈的**最低地址 `stack_base[0]`** 写入 8B 暗号 `0xDEADBEEFCAFEBABE`；
+  2. **查哨兵**：每次任务切走时读一眼 `stack_base[0]`，若被冲破底线的压栈踩改，立即调用 `mr_panic(MR_PANIC_STACK_OVERFLOW, old_tcb)` 精准报出肇事任务，防止悄无声息踩坏相邻 RAM 几天后才莫名 `HardFault`；
+  3. **编译期零成本开关**：`#if (MR_CFG_CHECK_STACK_CANARY != 0)` 随 `MR_CFG_CHECK_LEVEL` 自动控制——默认 `Level 1/2` 开启，`Level 0` 发布态在预处理阶段**整段移除**，0 字节 Flash、0 时钟周期损耗；
+  4. **诚实边界**：可抓住逐步压满或连续写入导致的栈底越界；但若某函数声明超大局部数组（如 `char huge[4096]`）且只读写跳过 `stack_base[0]` 的远端位置，软件哨兵无法拦截，二期需配合 Cortex-M4 **MPU** 硬件保护兜底。
+- **交接函数的其余 3 步**：
+  - `old == DYING`：此时硬件 `PSP` 已切离旧栈，安全清零 `old->magic = 0`、置 `TERMINATED` 即刻归还内存；
+  - `old == RUNNING`：回退 `READY`，**刻意保留 `slice_rem` 防同优饥饿**（若 `old` 已置 `BLOCKED` 则绝不误改）；
+  - 最后置 `new->state = RUNNING` 并更新唯一全局运行指针 `g_mr_curr_tcb = new`。
+
+---
+
+### 2. `mr_list_rotate_left()`：循环左旋一格（不是链表反转！）
+
+- **作用**：同优先级时间片轮转（Round-Robin）与 `mr_task_yield()` 的 `O(1)` 核心动作。
+- **直观对比**：哨兵 `head` 永远不动，左旋是把 `[A, B, C]` 队首 `A` 摘下插到队尾变成 **`[B, C, A]`** → 再旋 **`[C, A, B]`** → 公平轮流坐庄（若做成反转 Reverse 会变成 `[C, B, A]`，破坏公平顺序）。
+- **双条件空转守卫**：`if (head->next != head && head->next->next != head)`——前者排除空表（0 任务），后者排除单元素表（`[A]` 自己旋自己无意义），仅当同级至少 2 个任务时才执行固定 8 次指针赋值。
+
+---
+
+### 3. `mr_readyq_insert_head()` vs `mr_readyq_insert_tail()`
+
+| 原语 | 队列效果 | 典型 RTOS 场景 | `minirtos` 现状 |
+|---|---|---|---|
+| `mr_readyq_insert_tail()` | 排在同级队尾（FIFO） | 新建任务、阻塞唤醒、轮转/`yield`、优先级继承跨级迁移 | **全部常规路径统一采用** |
+| `mr_readyq_insert_head()` | 插在同级队首（立即抢跑） | 摘出再放回时保住残余时间片、高紧迫度同级插队唤醒 | **预留对称原语**：因 `RUNNING` 任务留驻队首不摘出，被抢占时本来就在首位，免去头插；未调用的 `static inline` 编译后占 **0 字节 Flash** |
+
+---
+
+### 4. `mr_waitq_insert()`（IPC 等待队列，与延时队列严格区分！）
+
+| 函数 | 挂载节点 | 目标队列 | 排序依据 |
+|---|---|---|---|
+| `mr_waitq_insert()` | `task->sched_node` | 信号量/互斥量/消息队列 **`wq`** | **`eff_prio` 升序**（数字越小越靠前） |
+| `mr_tick_list_insert()` | `task->timer_node` | 全局延时/超时链 **`g_tick_list`** | **`wake_tick` 先后**（`mr_tick_before` 防回绕） |
+
+*(带超时的 `sem_take(100)` 会同时调用这两个函数，双链并发挂载。)*
+
+- **插入算法 walkthrough**（设原链 `[head] ⇄ [T1:P5] ⇄ [T2:P10] ⇄ [T3:P20]`）：
+  - **关键是严格小于 `<`（而非 `<=`）**：
+    - 插 `T4 (P7)`：`7 < 10` 命中，停在 `T2` 前执行 `insert_before` → `[5, 7, 10, 20]`；
+    - 插 `T5 (P10)`：`10 < 10` 为假跳过 `T2`，直到 `10 < 20` 停在 `T3` 前 → `[5, 7, 10, 10, 20]`（**同级严格保持 FIFO**）；
+    - 空队或最低优 `T6 (P25)`：循环退出时 `pos == &wq->list`（哨兵头），`insert_before(head, T6)` **天然等价尾插**，无需任何额外 `if (empty)` 分支。
+
+---
+
+## 第六篇｜Step 2-C (Part 1) 实录：`init/delete` 五道防线、临界区内抢占与 Review 收获
+
+对应源码：[mr_api.h](../include/mr_api.h)、[mr_sched.c](../src/mr_sched.c)、[test_s2c_task_init_del.c](../tests/host/test_s2c_task_init_del.c)
+
+![Step 2-C (Part 1)：任务创建/他删五道防线、临界区内抢占时序与 Code Review 收获](images/s2c_init_del_and_preempt.png)
+
+---
+
+### 1. 关键时序答疑：`mr_sched_reschedule()` 在 `mr_port_irq_restore(state)` 之前会不会丢掉开中断？
+
+**不会！** 反而是把 `reschedule()` 包在关中断区内、紧贴 `irq_restore(state)` 结束，才能同时保住原子性与实时性：
+
+1. `state = mr_port_irq_save()` 将 `BASEPRI` 抬到 `0x50`；
+2. `mr_sched_reschedule()` 调 `mr_port_yield()` 置位 `PENDSVSET`——因 `PendSV` 硬件优先级最低（`0xFF`），**被 `0x50` 阈值屏蔽，绝不会在关中断内强行切走**，函数正常返回；
+3. 紧接着 `mr_port_irq_restore(state)` 将 `BASEPRI` 降回 `0x00`——**就在降回 `0x00` 的那一纳秒**，挂号的 `PendSV` 解禁并立刻切栈（保存旧任务现场时 `BASEPRI` 早已是 `0x00`）；
+4. 未来切回原任务时，从 `return MR_OK;` 恢复，中断完好处于开启状态；若调用者外层已关中断（`state == 0x50`），`PendSV` 则自然延后到外层 `restore(0)` 再触发。
+
+> **反例警示**：若先 `irq_restore()` 再 `reschedule()`，中间露出的 1~2 条指令窗口会被外设 ISR 抢占并改写就绪表，导致仲裁状态竞态撕裂。
+
+---
+
+### 2. `mr_task_init()` 与 `mr_task_delete()` 的三个黄金防坑细节
+
+1. **`task_is_live()` 额外判一句 `task == g_mr_curr_tcb`**：
+   - `DYING` 自删过渡态的任务已从 `g_mr_all_tasks` 摘除，但硬件 `PSP` 尚未切离（仍等于 `g_mr_curr_tcb` 且 `magic` 未清零）；加上这半句后，切栈完成前企图重 `init` 该 `DYING` 任务会被精确拦下返 `MR_ERR_BUSY`（同时仍 100% 兼容 `0xA5` 脏内存与撞车魔数脏内存）。
+2. **禁删 `Idle` 比对静态地址 `task == &s_idle_tcb`，绝不读脏 `sched_flags`**：
+   - 若调用方传入未初始化脏内存 TCB，读脏 `sched_flags` 恰好命中 `MR_TF_IDLE` 位会把 `MR_ERR_STATE` 误判成 `MR_ERR_INVAL`。
+3. **Code Review 抓获：摘链绝不静默容忍“非自身 `RUNNING` 态”**：
+   - `mr_task_delete()` 前面已拦截 `task == g_mr_curr_tcb`；按单核不变量 **I3**，此时目标绝不可能是 `RUNNING`。初版误写的 `state == READY || state == RUNNING` 会静默掩盖内核状态损坏，已收紧为：仅允许 `READY`（`mr_readyq_remove`）与 `BLOCKED`（`mr_list_remove`），其余任何状态（含意外 `RUNNING`）当场拉响 `mr_panic(MR_PANIC_INTERNAL, task)`。
+
+---
+
+### 3. 今日收口状态
+
+- **测试结果**：CTest **4/4 全绿**（`test_s1_layout_list` 203、`test_s2a_core_locks` 72、`test_s2b_sched_idle` 75、`test_s2c_task_init_del` 89，累计 **439 项断言 0 失败**），Cortex-M4 交叉编译零警告（内核全局固定 `.bss = 650 B`）。
+- **下次继续**：填完 Step 2-C 剩余 5 个函数（`mr_task_exit`、`mr_task_yield`、`mr_task_get_state`、`mr_task_check_stack_canary` 与 `I1~I5` 不变式自检器），收口 Step 2 后进入 Step 3（Cortex-M4 `BASEPRI` + `SVC/PendSV` 独立 `.S` 汇编）。

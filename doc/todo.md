@@ -34,46 +34,46 @@
 > **本步目标**：不混入硬件汇编，先把 100% 纯 C99 的内核调度决策、两级锁与借用内存生灭状态机写完，通过 `port/host_test` 仿真层在 PC 上把所有正常路径与异常错误码测到零瑕疵。
 
 ### 2.1 移植层窄接口补全（`port/mr_port.h`）
-- [ ] 定义参数化最小栈容量常量 `MR_PORT_MIN_STACK_BYTES`（涵盖 64B 上下文帧 + 8B 栈底哨兵 + 安全余量，预留二期 FPU 扩展位）
-- [ ] 声明中断屏蔽保存与恢复接口：`mr_port_irq_save(void)` / `mr_port_irq_restore(mr_irq_state_t state)`
-- [ ] 声明执行上下文判别接口：`mr_port_is_in_isr(void)`
-- [ ] 声明初始伪栈帧构造与切换触发接口：`mr_port_stack_init(...)`、`mr_port_start_first_task(void)`、`mr_port_yield(void)`
+- [x] 定义参数化最小栈容量常量 `MR_PORT_MIN_STACK_BYTES`（涵盖 64B 上下文帧 + 8B 栈底哨兵 + 安全余量，预留二期 FPU 扩展位）
+- [x] 声明中断屏蔽保存与恢复接口：`mr_port_irq_save(void)` / `mr_port_irq_restore(mr_irq_state_t state)`
+- [x] 声明执行上下文判别接口：`mr_port_is_in_isr(void)`
+- [x] 声明初始伪栈帧构造与切换触发接口：`mr_port_stack_init(...)`、`mr_port_start_first_task(void)`、`mr_port_yield(void)`
 
 ### 2.2 第一批公开 API 契约头（`include/mr_api.h` 并聚合至 `include/minirtos.h`）
-- [ ] **内核控制与钩子**：`mr_kernel_init(void)`、`mr_kernel_start(void)`、`mr_kernel_get_state(void)`；注册致命故障回调 `mr_panic_hook_set(fn)`（涵盖栈溢出、持锁自删）与低功耗 `mr_idle_hook_set(fn)`（禁阻塞铁律）
-- [ ] **两级并发保护**：
+- [x] **内核控制与钩子**：`mr_kernel_init(void)`、`mr_kernel_start(void)`、`mr_kernel_get_state(void)`；注册致命故障回调 `mr_panic_hook_set(fn)`（涵盖栈溢出、持锁自删）与低功耗 `mr_idle_hook_set(fn)`（禁阻塞铁律）
+- [x] **两级并发保护**：
   - 硬临界区：`mr_irq_save(void)` / `mr_irq_restore(mr_irq_state_t state)`（局部变量保存恢复，与 `minibuf` `MB_CRIT_ENTER` 同构，线程与 ISR 通用）
   - 调度器锁：`mr_sched_lock(void)` / `mr_sched_unlock(void)`（不关中断、仅推迟切换；锁定期间调任何阻塞接口一律同步拒绝返 `MR_ERR_STATE`；禁 ISR 调用）
-- [ ] **任务生命周期与调度**：
-  - `mr_task_init(tcb, name, entry, arg, prio, stack_buf, stack_bytes, time_slice)`
-  - `mr_task_delete(mr_task_t *task)`（**专职他删**：返回 `MR_OK` 瞬间内存即安全归还调用方）
-  - `mr_task_exit(void)`（**专职自删**：主动退出当前任务，经 `DYING` 态由切换层安全释放）
-  - `mr_task_yield(void)`（主动让出处理器给同优先级伙伴任务）
-  - 查询与诊断：`mr_task_self(void)`、`mr_task_get_state(const mr_task_t *task)`、`mr_task_check_stack_canary(const mr_task_t *task)`
+- [ ] **任务生命周期与调度**（已声明完整框架；已完成 `init` / `delete`）：
+  - [x] `mr_task_init(tcb, name, entry, arg, prio, stack_buf, stack_bytes, time_slice)`
+  - [x] `mr_task_delete(mr_task_t *task)`（**专职他删**：返回 `MR_OK` 瞬间内存即安全归还调用方）
+  - [ ] `mr_task_exit(void)`（**专职自删**：主动退出当前任务，经 `DYING` 态由切换层安全释放）
+  - [ ] `mr_task_yield(void)`（主动让出处理器给同优先级伙伴任务）
+  - [ ] 查询与诊断：`mr_task_self(void)`、`mr_task_get_state(const mr_task_t *task)`、`mr_task_check_stack_canary(const mr_task_t *task)`
 
 ### 2.3 内核全局实例、内置 Idle 与调度器锁（`src/mr_internal.h` + `src/mr_kernel.c`）
-- [ ] 定义内核生命周期枚举（`MR_KERNEL_UNINIT` / `MR_KERNEL_INITED` / `MR_KERNEL_RUNNING`）
-- [ ] 定义导出给汇编切换层的双全局指针：`g_mr_curr_tcb`（当前占据硬件栈的任务）与 `g_mr_next_tcb`（仲裁选出的目标任务）
-- [ ] 定义内核全局队列与锁状态：`g_mr_readyq`、`g_mr_tick_list`、`g_mr_all_tasks`、`g_mr_sched_lock_nest`、`g_mr_need_resched`
-- [ ] 实现内置静态 `Idle` 任务（独占最低优先级 `31`，栈支持 `MR_CFG_ATTR_IDLE_STACK` 段修饰），在 `mr_kernel_init()` 中自动初始化就绪
-- [ ] 实现 `mr_sched_lock()` / `mr_sched_unlock()`：拦截 ISR 误调（返 `MR_ERR_ISR_CTX`），最外层解锁归零时若 `g_mr_need_resched` 为真则当场兑现一次抢占切换
+- [x] 定义内核生命周期枚举（`MR_KERNEL_UNINIT` / `MR_KERNEL_INITED` / `MR_KERNEL_RUNNING`）
+- [x] 定义导出给汇编切换层的双全局指针：`g_mr_curr_tcb`（当前占据硬件栈的任务）与 `g_mr_next_tcb`（仲裁选出的目标任务）
+- [x] 定义内核全局队列与锁状态：`g_mr_readyq`、`g_mr_tick_list`、`g_mr_all_tasks`、`g_mr_sched_lock_nest`、`g_mr_need_resched`
+- [x] 实现内置静态 `Idle` 任务（独占最低优先级 `31`，栈支持 `MR_CFG_ATTR_IDLE_STACK` 段修饰），在 `mr_kernel_init()` 中自动初始化就绪
+- [x] 实现 `mr_sched_lock()` / `mr_sched_unlock()`：拦截 ISR 误调（返 `MR_ERR_ISR_CTX`），最外层解锁归零时若 `g_mr_need_resched` 为真则当场兑现一次抢占切换
 
 ### 2.4 双指针调度大脑与任务生灭状态机（`src/mr_sched.c`）
-- [ ] **双指针仲裁原语 `mr_sched_reschedule()`**：
+- [x] **双指针仲裁原语 `mr_sched_reschedule()`**：
   - `O(1)` 取出最高优队首赋给 `g_mr_next_tcb`（**绝不在 C 决策侧提前篡改 `g_mr_curr_tcb`**，兼容异步 `PendSV` 真正触发前被高优 ISR 多次刷新 `g_mr_next_tcb`）
-  - 若调度器处于锁定态则置 `g_mr_need_resched = true`；否则当 `next != curr` 时调用 `mr_port_yield()`
-- [ ] **上下文切换完成交接函数 `mr_sched_switch_context()`**（供 `PendSV` 或 Host 仿真桩在切栈点调用）：
+  - 若调度器处于锁定态则置 `g_mr_need_resched = (top != g_mr_curr_tcb)`（高优离开时自动撤账）；否则当 `top != curr` 时调用 `mr_port_yield()`
+- [x] **上下文切换完成交接函数 `mr_sched_switch_context()`**（供 `PendSV` 或 Host 仿真桩在切栈点调用）：
   - 可选校验切出任务的栈底 `0xDEADBEEFCAFEBABE` 哨兵
-  - 处理旧任务状态：若为 `DYING`（自删），在栈已切离的时间点清零 `old->magic = 0` 并置 `TERMINATED`；若仍为 `RUNNING` 则回退为 `READY`
+  - 处理旧任务状态：若为 `DYING`（自删），在栈已切离的时间点清零 `old->magic = 0` 并置 `TERMINATED`；若仍为 `RUNNING` 则回退为 `READY`（保留剩余 `slice_rem` 防饥饿）
   - 完成交接 `g_mr_curr_tcb = g_mr_next_tcb` 并将新任务状态置为 `RUNNING`
-- [ ] **`mr_task_init()` 五道防线实现**：
+- [x] **`mr_task_init()` 五道防线实现**：
   1. 拦截 ISR 上下文调用（返 `MR_ERR_ISR_CTX`）与内核未初始化状态（返 `MR_ERR_STATE`）
   2. 校验基础参数（空指针、用户优先级必须 `<= 30`，越界返 `MR_ERR_INVAL`；`time_slice == 0` 时回退默认时间片宏）
-  3. 活任务防覆盖：`magic == MR_TASK_MAGIC_ALIVE` 时遍历 `g_mr_all_tasks` 二次确认，真活任务返 `MR_ERR_BUSY`，脏内存随机撞车安全放行
+  3. 活任务/DYING 防覆盖：`magic == MR_TASK_MAGIC_ALIVE` 时核对 `curr_tcb` 或 `g_mr_all_tasks`，真活任务/DYING 返 `MR_ERR_BUSY`，脏内存随机撞车安全放行
   4. 严格对齐与容量校验：`stack_buf` 首地址或 `stack_bytes` 非 8 字节对齐返 `MR_ERR_ALIGN`；小于 `MR_PORT_MIN_STACK_BYTES` 返 `MR_ERR_SIZE`
   5. 写栈底魔数哨兵、调用 `mr_port_stack_init()`、挂入 `g_mr_all_tasks` 与 `g_mr_readyq`，若内核已运行且优先级更高则立即触发抢占
-- [ ] **`mr_task_delete()`（专职他删）实现**：
-  - 拦截 ISR 调用（`MR_ERR_ISR_CTX`）、空指针或禁删 `Idle`（`MR_ERR_INVAL`）、目标未存活或处于 `DYING`（`MR_ERR_STATE`）
+- [x] **`mr_task_delete()`（专职他删）实现**：
+  - 拦截 ISR 调用（`MR_ERR_ISR_CTX`）、空指针或禁删 `&s_idle_tcb`（`MR_ERR_INVAL`）、目标未存活或处于 `DYING`（`MR_ERR_STATE`）
   - 拦截传入 `curr` 自身或正持有互斥量的任务（返 `MR_ERR_BUSY`，物理杜绝调用方在自身运行栈上误调 `free`）
   - 摘除 `sched_node` / `timer_node` / `all_node`，清零 `magic = 0`、置 `TERMINATED`
 - [ ] **`mr_task_exit()` 与退出跳板实现（专职自删）**：
@@ -82,8 +82,8 @@
   - 拦截 ISR 调用与调度锁锁定态；同级就绪链左旋 `mr_readyq_rotate`、重置 `slice_rem` 并重调度
 
 ### 2.5 宿主机仿真移植层与双目标编译适配（`port/host_test/` & `port/cortex_m4/`）
-- [ ] 编写 `port/host_test/mr_port_host.c`（及测试辅助控制头 `mr_port_host.h`）：支持模拟中断开关计数、模拟进出 ISR 上下文、支持**即时切换**与**延迟 PendSV（模拟多次抢占合并）**两种测试驱动模式
-- [ ] 编写 `port/cortex_m4/mr_port_cm4_stub.c` 最小编译占位桩（Step 3 替换为真实 `BASEPRI` 与汇编），确保 Step 2 阶段 `.\build.ps1 -Target all` 双目标继续 100% 零警告构建通过
+- [x] 编写 `port/host_test/mr_port_host.c`（及测试辅助控制头 `mr_port_host.h`）：支持模拟中断掩码保存恢复、模拟进出 ISR 上下文、支持**即时切换**与**延迟 PendSV（模拟多次抢占合并）**两种测试驱动模式
+- [x] 编写 `port/cortex_m4/mr_port_cm4_stub.c` 最小编译占位桩（Step 3 替换为真实 `BASEPRI` 与汇编），确保 Step 2 阶段 `.\build.ps1 -Target all` 双目标继续 100% 零警告构建通过
 
 ### 2.6 Step 2 单元测试与原理笔记沉淀
 - [ ] 在 `MR_CFG_CHECK_LEVEL >= 2` 下实现初版 `mr_debug_verify_invariants()`（覆盖调度与生命周期不变式 `I1 ~ I5`，Step 4~6 逐步扩充至 `I10`）

@@ -1,0 +1,109 @@
+#ifndef MR_API_H
+#define MR_API_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "mr_config.h"
+#include "mr_err.h"
+#include "mr_types.h"
+#include "mr_port.h"
+
+/*
+ * minirtos Public API (Step 2-A batch: Kernel state, hooks & concurrency locks).
+ * Full contract matrix and error code specifications: doc/manual.md.
+ */
+
+/* ==========================================================================
+ * 1. Kernel Lifecycle State & System Hooks
+ * ========================================================================== */
+
+/* Initialize kernel global queues and built-in static Idle task (prio 31). */
+mr_err_t          mr_kernel_init(void);
+
+/* Select highest-priority ready task and start scheduling. */
+mr_err_t          mr_kernel_start(void);
+
+/* Query current kernel lifecycle state (UNINIT / INITED / RUNNING). */
+mr_kernel_state_t mr_kernel_get_state(void);
+
+/* Register optional fatal fault callback (pass NULL to restore halt default). */
+void              mr_panic_hook_set(mr_panic_hook_t hook);
+
+/* Register optional Idle task callback (e.g. __WFI(); MUST NOT block). */
+void              mr_idle_hook_set(mr_idle_hook_t hook);
+
+/* ==========================================================================
+ * 2. Two-Level Concurrency Protection
+ * ========================================================================== */
+
+/*
+ * Level 1 — Hard critical section (thread & managed ISR safe, nestable).
+ * Uses caller-local `mr_irq_state_t` (BASEPRI save/restore on Cortex-M4),
+ * structurally matching minibuf's MB_CRIT_ENTER/EXIT pattern.
+ */
+mr_irq_state_t    mr_irq_save(void);
+void              mr_irq_restore(mr_irq_state_t state);
+
+/* Return true when executing inside an interrupt/exception handler (IPSR != 0). */
+bool              mr_in_isr(void);
+
+/*
+ * Level 2 — Scheduler lock (thread-only, nestable, interrupts stay ENABLED).
+ * Freezes task preemption without raising BASEPRI; deferred reschedule fires
+ * when the outermost mr_sched_unlock() drops nesting back to 0.
+ * Errors: MR_ERR_ISR_CTX, MR_ERR_STATE (kernel not RUNNING or unlock underflow).
+ */
+mr_err_t          mr_sched_lock(void);
+mr_err_t          mr_sched_unlock(void);
+
+/* ==========================================================================
+ * 3. Task Lifecycle, Scheduling & Diagnostics (Step 2-C)
+ * ========================================================================== */
+
+/*
+ * Initialize and enqueue a caller-owned task control block and 8B-aligned stack.
+ * Errors: MR_ERR_ISR_CTX, MR_ERR_STATE, MR_ERR_INVAL, MR_ERR_BUSY,
+ *         MR_ERR_ALIGN, MR_ERR_SIZE.
+ */
+mr_err_t          mr_task_init(mr_task_t       *task,
+                               const char      *name,
+                               mr_task_fn_t     entry,
+                               void            *arg,
+                               uint8_t          prio,
+                               mr_stack_elem_t *stack_buf,
+                               size_t           stack_bytes,
+                               uint32_t         time_slice);
+
+/*
+ * Delete ANOTHER task synchronously (caller-owned memory returns immediately
+ * upon MR_OK). Refuses self-delete, Idle task, and tasks holding mutexes.
+ * Errors: MR_ERR_ISR_CTX, MR_ERR_INVAL, MR_ERR_STATE, MR_ERR_BUSY.
+ */
+mr_err_t          mr_task_delete(mr_task_t *task);
+
+/* Self-delete current task (transitions to DYING; memory returns post-PendSV). */
+void              mr_task_exit(void);
+
+/* Cooperatively yield CPU to the next peer at the same priority level. */
+mr_err_t          mr_task_yield(void);
+
+/* Return pointer to currently executing TCB, or NULL before kernel start. */
+mr_task_t        *mr_task_self(void);
+
+/* Query task lifecycle state (returns TERMINATED if `task == NULL`). */
+mr_task_state_t   mr_task_get_state(const mr_task_t *task);
+
+/* Check bottom-of-stack magic canary (MR_OK / MR_ERR_STATE / MR_ERR_INVAL). */
+mr_err_t          mr_task_check_stack_canary(const mr_task_t *task);
+
+/* ==========================================================================
+ * 4. Debug Invariant Audit (MR_CFG_CHECK_LEVEL >= 2)
+ * ========================================================================== */
+
+#if (MR_CFG_CHECK_LEVEL >= 2)
+mr_err_t          mr_debug_verify_invariants(void);
+#endif
+
+#endif /* MR_API_H */

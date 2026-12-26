@@ -1,6 +1,20 @@
 # minirtos 第一版技术规格与 API 契约手册（Manual v0.1）
 
-本手册是 `minirtos` 第一版（Phase 1）的**编码宪法与调用契约标准**。所有内核实现、移植层封装与单元测试断言均以本手册定义的字节尺寸、全局数学不变式、上下文许可矩阵与返回值集合为准。
+本手册是 `minirtos` 第一版（Phase 1）的**编码宪法与调用契约标准**。所有内核实现、移植层封装与单元测试断言均以本手册定义的字节尺寸、全局数学不变式、微观调度状态机、上下文许可矩阵与返回值集合为准。
+
+---
+
+## 目录
+
+1. [静态内存模型与 RAM 预算账本](#1-静态内存模型与-ram-预算账本)
+2. [十大全局数学不变式与诊断检查分级](#2-十大全局数学不变式与诊断检查分级)
+3. [调度仲裁与防饥饿时间片微观契约](#3-调度仲裁与防饥饿时间片微观契约)
+4. [错误码字典与致命故障分流契约](#4-错误码字典与致命故障分流契约)
+5. [执行上下文许可矩阵](#5-执行上下文许可矩阵)
+6. [公开 API 原型与逐项契约详表](#6-公开-api-原型与逐项契约详表)
+7. [编译期配置宏参考详表](#7-编译期配置宏参考详表)
+8. [移植层窄接口契约与宿主机单步仿真规范](#8-移植层窄接口契约与宿主机单步仿真规范)
+9. [标准使用范式与安全代码模板](#9-标准使用范式与安全代码模板)
 
 ---
 
@@ -79,9 +93,38 @@ Total_RTOS_RAM (Bytes) = 652
 
 ---
 
-## 3. 错误码字典与致命故障分流契约
+## 3. 调度仲裁与防饥饿时间片微观契约
 
-### 3.1 同步返回错误码（`mr_err_t`）
+### 3.1 启动前（`INITED`）与运行中（`RUNNING`）的抢占触发边界
+
+1. **启动前阶段（`MR_KERNEL_STATE_INITED`）**：
+   - 调用 `mr_task_init()` 或 `mr_task_delete()` 仅维护 `g_mr_readyq` 与 `g_mr_all_tasks`，**严禁调用 `mr_port_yield()`**（此时硬件 `PSP` 尚未通过 `SVC` 建立）。
+   - 所有就绪任务统一在 `mr_kernel_start()` 时进行首次最高优仲裁并一次性切入。
+2. **运行中阶段（`MR_KERNEL_STATE_RUNNING`）**：
+   - 任何导致 `top = mr_readyq_peek_highest(&g_mr_readyq)` 与 `g_mr_curr_tcb` 不一致的内核事件（包括运行期动态 `mr_task_init` 创建了更高优任务、IPC 唤醒了更高优任务、解锁回退了当前任务优先级、当前任务阻塞/退出/时间片耗尽轮转），统一进入 `mr_sched_reschedule()`：
+     - 始终先刷新目标指针 `g_mr_next_tcb = top`（**绝不在 C 决策层直接改写 `g_mr_curr_tcb`**）；
+     - 若 `g_mr_sched_lock_nest == 0`：立即调用 `mr_port_yield()` 触发抢占（因此运行期动态创建高优子任务会当场抢占创建者；若创建者需批量建完多个高优子任务再统一放行，须用 `mr_sched_lock() / mr_sched_unlock()` 包裹）；
+     - 若 `g_mr_sched_lock_nest > 0`：仅记录 `g_mr_need_resched = true`，推迟至最外层 `mr_sched_unlock()` 嵌套归零时一次性兑现切换。
+
+### 3.2 同优先级入队位置与防饥饿时间片（`slice_rem`）状态机
+
+为防止周期性高频高优任务不断打断同优队首任务、若每次切回都重置时间片会导致同级队尾伙伴**永久饥饿**，内核对队列位置与剩余时间片 `slice_rem` 执行如下严格约定：
+
+| 调度事件 | 在 `lists[eff_prio]` 中的队列动作 | `slice_rem` 处理规则 | 设计目的 |
+|---|---|---|---|
+| **新建任务 (`mr_task_init`)** | 插入 `lists[prio]` **队尾 (`insert_tail`)** | 初始化为 `time_slice` | 不无故抢占正在运行的同优先级伙伴，保持 FIFO 秩序 |
+| **阻塞唤醒 (`BLOCKED -> READY`)** | 插入 `lists[eff_prio]` **队尾 (`insert_tail`)** | 重置充满为 `time_slice` | 新醒任务排在同级已就绪伙伴之后，获新一轮完整配额 |
+| **被高优先级任务抢占** | **保留在原级 `lists[eff_prio]` 队首不动** | **保持原剩余值不变（严禁重置）** | **核心防饥饿规则**：高优任务让出后继续扣完剩余配额，确保同级后续任务按期轮转 |
+| **常规 `SysTick` 推进 (`slice_rem > 1`)** | 保留在队首不动 | `slice_rem--` | 零链表写操作、零位图修改 |
+| **时间片耗尽 (`slice_rem` 减至 `0`)** | `lists[eff_prio]` **左旋一格**（旧队首移至队尾） | 重置充满为 `time_slice` | 同级下一伙伴升至队首并触发切换（若同级仅 1 个任务则免切换续跑） |
+| **主动让出 (`mr_task_yield`)** | `lists[eff_prio]` **左旋一格**（移至同级队尾） | 重置充满为 `time_slice` | 立即把 CPU 让给同级下一伙伴，自身排回同级末尾 |
+| **优先级继承提权 / 解锁降权** | 从旧级摘出，插入 `lists[new_prio]` **队尾**（若在 `waitq` 中则重排 `waitq`） | 若处于就绪态则充满为 `time_slice` | 跨级迁移后遵守目标优先级队列的 FIFO 公平性 |
+
+---
+
+## 4. 错误码字典与致命故障分流契约
+
+### 4.1 同步返回错误码（`mr_err_t`）
 
 | 枚举值 | 数值 | 精确语义与触发场景 |
 |---|---|---|
@@ -99,7 +142,7 @@ Total_RTOS_RAM (Bytes) = 652
 | `MR_ERR_NOT_OWNER` | `11` | 非当前持有者任务企图调用 `mr_mutex_unlock()` |
 | `MR_ERR_ISR_CTX` | `12` | 在 ISR 中调用线程专用 API，或在线程态中调用 `*_from_isr()` 专用 API |
 
-### 3.2 异步/无返回值致命故障码（`mr_panic_reason_t` -> `mr_panic_hook_t`）
+### 4.2 异步/无返回值致命故障码（`mr_panic_reason_t` -> `mr_panic_hook_t`）
 
 | 故障枚举 | 触发位置 | 默认行为（未注册用户钩子时） |
 |---|---|---|
@@ -110,7 +153,7 @@ Total_RTOS_RAM (Bytes) = 652
 
 ---
 
-## 4. 执行上下文许可矩阵
+## 5. 执行上下文许可矩阵
 
 系统中存在 5 类运行上下文，各 API 的调用合法性严格遵循下表（违规调用绝不静默放行）：
 
@@ -130,9 +173,9 @@ Total_RTOS_RAM (Bytes) = 652
 
 ---
 
-## 5. 公开 API 原型与契约详表（`include/mr_api.h`）
+## 6. 公开 API 原型与逐项契约详表（`include/mr_api.h`）
 
-### 5.1 内核生命周期与系统钩子
+### 6.1 内核生命周期与系统钩子
 
 ```c
 mr_err_t          mr_kernel_init(void);
@@ -144,9 +187,9 @@ void              mr_idle_hook_set(mr_idle_hook_t hook);
 ```
 
 - `mr_kernel_init`：重置全局队列并自动初始化内置 `31` 级 `Idle` 任务。若内核已处于 `RUNNING` 态返回 `MR_ERR_STATE`；若在 ISR 中调用返回 `MR_ERR_ISR_CTX`。
-- `mr_kernel_start`：选出当前最高优先级就绪任务并通过移植层启动调度；正常情况下永不返回。未先调 `mr_kernel_init` 返回 `MR_ERR_STATE`；ISR 调用返回 `MR_ERR_ISR_CTX`。
+- `mr_kernel_start`：选出当前最高优先级就绪任务并通过移植层启动调度；硬件目标上正常永不返回（宿主机单步仿真下将首个任务切入 `RUNNING` 后返回 `MR_OK` 供测试驱动推进）。未先调 `mr_kernel_init` 返回 `MR_ERR_STATE`；ISR 调用返回 `MR_ERR_ISR_CTX`。
 
-### 5.2 两级并发保护
+### 6.2 两级并发保护
 
 ```c
 mr_irq_state_t    mr_irq_save(void);
@@ -160,7 +203,7 @@ mr_err_t          mr_sched_unlock(void);
 - `mr_irq_save / restore`：局部变量保存/恢复受管中断屏蔽状态（Cortex-M4 读写 `BASEPRI`），线程与受管 ISR 通用，支持任意层嵌套。
 - `mr_sched_lock / unlock`：仅冻结任务抢占切换，不屏蔽中断。可能返回：`MR_OK`、`MR_ERR_ISR_CTX`、`MR_ERR_STATE`（内核未运行或 `unlock` 多于 `lock` 下溢）。最外层 `unlock` 归零时自动补发期间挂起的最高优切换。
 
-### 5.3 任务管理与栈安全诊断
+### 6.3 任务管理与栈安全诊断
 
 ```c
 mr_err_t          mr_task_init(mr_task_t       *task,
@@ -190,7 +233,7 @@ mr_err_t          mr_task_check_stack_canary(const mr_task_t *task);
 - `mr_task_exit`（专职自删）：将当前任务置为 `DYING` 并触发切换（入口函数直接 `return` 亦自动跳入此路径）；若持有未释放互斥量则触发 `MR_PANIC_EXIT_WITH_MUTEX`。
 - `mr_task_check_stack_canary`：检查目标任务栈底哨兵是否完好，完好返回 `MR_OK`，被踩返回 `MR_ERR_STATE`，空指针/未存活返回 `MR_ERR_INVAL`。
 
-### 5.4 系统时基与延时
+### 6.4 系统时基与延时
 
 ```c
 void              mr_tick_isr(void);
@@ -201,7 +244,7 @@ mr_err_t          mr_task_delay(mr_tick_t ticks);
 - `mr_tick_isr`：供板级 `SysTick_Handler` 调用（支持与 `HAL_IncTick()` 共存）；内核进入 `RUNNING` 前调用将安全无操作早退。
 - `mr_task_delay`：`ticks == 0` 等价于 `mr_task_yield()`；有限延时要求 `1 <= ticks <= MR_TICK_MAX_DELAY (0x7FFFFFFF)`（传 `MR_WAIT_FOREVER` 或超限值返回 `MR_ERR_INVAL`）。锁调度器期间调用返回 `MR_ERR_STATE`；ISR 调用返回 `MR_ERR_ISR_CTX`。硬件保底延时推荐配合 `MR_MS_TO_TICKS_AT_LEAST(ms)` 使用。
 
-### 5.5 计数 / 二值信号量（`mr_sem_t`）
+### 6.5 计数 / 二值信号量（`mr_sem_t`）
 
 ```c
 mr_err_t          mr_sem_init(mr_sem_t *sem, uint32_t init_count, uint32_t max_count);
@@ -217,7 +260,7 @@ mr_err_t          mr_sem_get_count(const mr_sem_t *sem, uint32_t *out_count);
 - `mr_sem_take`：返回码集合 `MR_OK`、`MR_ERR_EMPTY`（`timeout == MR_NO_WAIT` 且计数为 0）、`MR_ERR_TIMEOUT`、`MR_ERR_INVAL`、`MR_ERR_STATE`（对象未初始化，或 `timeout > 0` 时处于 `sched_lock` 锁定态）、`MR_ERR_ISR_CTX`。
 - `mr_sem_give / give_from_isr`：若有等待任务则唤醒 `waitq` 队首最高优任务；否则递增计数，若已达 `max_count` 返回 `MR_ERR_FULL`。
 
-### 5.6 非递归优先级继承互斥量（`mr_mutex_t`）
+### 6.6 非递归优先级继承互斥量（`mr_mutex_t`）
 
 ```c
 mr_err_t          mr_mutex_init(mr_mutex_t *mutex);
@@ -234,7 +277,7 @@ mr_err_t          mr_mutex_unlock(mr_mutex_t *mutex);
   - 若阻塞等待，自动触发沿 `wait_obj -> owner` 链（最大深度 `MR_CFG_PI_MAX_CHAIN_DEPTH`）的优先级提权与阻塞队列动态重排；若超时返回 `MR_ERR_TIMEOUT` 并联动回退持有者继承优先级。
 - `mr_mutex_unlock`：调用者非 `owner` 返回 `MR_ERR_NOT_OWNER`；解锁后根据剩余 `held_mutex_list` 精确回退自身 `eff_prio`，并将锁直接移交 `waitq` 队首最高优等待者。
 
-### 5.7 定长环形消息队列（`mr_mq_t`，含双向阻塞与紧急插队）
+### 6.7 定长环形消息队列（`mr_mq_t`，含双向阻塞与紧急插队）
 
 ```c
 mr_err_t          mr_mq_init(mr_mq_t    *mq,
@@ -261,7 +304,7 @@ mr_err_t          mr_mq_get_count(const mr_mq_t *mq, uint16_t *out_count);
   - 若缓冲区已满：`timeout == MR_NO_WAIT`（及 `*_from_isr` 版本）立即返回 `MR_ERR_FULL`；线程态 `timeout > 0` 挂入 `send_waitq` 阻塞等待空槽（其中 `send_urgent` 标记 `MR_TF_MQ_URGENT`，空槽腾出唤醒时仍压入 `head - 1` 队首）。
 - `mr_mq_recv / recv_from_isr`：队列为空且非阻塞时返回 `MR_ERR_EMPTY`，超时返回 `MR_ERR_TIMEOUT`；读走 1 条消息后若 `send_waitq` 非空，当场搬入队首等待生产者的数据并唤醒该生产者。
 
-### 5.8 测试与深度诊断审计接口
+### 6.8 测试与深度诊断审计接口
 
 ```c
 #if (MR_CFG_CHECK_LEVEL >= 2)
@@ -269,4 +312,134 @@ mr_err_t          mr_debug_verify_invariants(void);
 #endif
 ```
 
-- 在硬临界区内完整校验第 2.2 节定义的十大全局不变式 `I1 ~ I10`，全部满足返回 `MR_OK`，任一违约返回 `MR_ERR_STATE`（或触发测试断言定位具体失步节点）。
+- 在硬临界区内完整校验第 2.2 节定义的十大全局不变式 `I1 ~ I10`，全部满足返回 `MR_OK`，任一违约返回 `MR_ERR_STATE`。
+
+---
+
+## 7. 编译期配置宏参考详表（`include/mr_config.h`）
+
+所有 `MR_CFG_*` 宏均支持通过编译器 `-D` 选项在构建期无侵入覆盖：
+
+| 配置宏名称 | 默认值 | 合法范围 / 约束 | 工程作用说明 |
+|---|---|---|---|
+| `MR_CFG_TICK_HZ` | `1000u` | `10 .. 100000` | 系统滴答频率（Hz），决定 `MR_MS_TO_TICKS_AT_LEAST(ms)` 换算比例 |
+| `MR_CFG_DEFAULT_TIME_SLICE` | `10u` | `>= 1u` | `mr_task_init` 传入 `time_slice == 0` 时采用的默认同优轮转配额（ticks） |
+| `MR_CFG_IDLE_STACK_BYTES` | `256u` | `>= MR_PORT_MIN_STACK_BYTES` 且 8B 对齐 | 内核内置静态 `Idle` 任务的栈字节容量 |
+| `MR_CFG_ATTR_IDLE_STACK` | 空 | 编译器段修饰属性 | 允许将内置 Idle 栈定向到特定高速内存段（如 STM32F4 `.ccmram`） |
+| `MR_CFG_NVIC_PRIO_BITS` | `4u` | `2 .. 8`（STM32F4 为 `4`） | 目标 Cortex-M 芯片实际实现的 NVIC 优先级高有效位数 |
+| `MR_CFG_MAX_SYSCALL_IRQ_PRIO` | `5u` | `1 .. (1 << PRIO_BITS) - 2` | 受管中断逻辑优先级阈值；数值小于该值的超硬实时中断不受 RTOS 屏蔽 |
+| `MR_CFG_ENABLE_FPU` | `0` | `0`（软浮点）或 `1`（硬件 FPU） | 一期默认 `0`；二期置 `1` 激活 `PendSV` 中 `S16~S31` 惰性压栈条件指令与栈深上浮 |
+| `MR_CFG_PI_MAX_CHAIN_DEPTH` | `8u` | `1 .. 32` | 互斥量链式优先级继承向上追踪的最大深度，确保关中断耗时严格有界 |
+| `MR_CFG_CHECK_LEVEL` | `1` | `0` / `1` / `2` | 诊断检查等级（`0` 发布极速、`1` 切栈哨兵、`2` 开启全局十大不变式审计函数） |
+| `MR_CFG_CHECK_STACK_CANARY` | `CHECK_LEVEL >= 1` | `0` 或 `1` | 是否在上下文切换时校验栈底 8B 魔数哨兵 `0xDEADBEEFCAFEBABE` |
+
+---
+
+## 8. 移植层窄接口契约与宿主机单步仿真规范
+
+### 8.1 内核与移植层的切换握手边界
+
+内核 `src/` 与移植层 `port/` 之间仅通过以下共享符号与窄接口通信：
+
+- **双全局任务指针**：
+  - `mr_task_t * volatile g_mr_curr_tcb`：当前物理占据硬件栈（或仿真当前身份）的任务；**仅允许在 `mr_kernel_start` 启动点及移植层切栈交接函数 `mr_sched_switch_context()` 内更新**。
+  - `mr_task_t * volatile g_mr_next_tcb`：C 调度器选出的最新最高优目标任务；在异步 `PendSV` 真正执行前可被嵌套 ISR 反复刷新。
+- **最小栈深常量 `MR_PORT_MIN_STACK_BYTES`**：
+  - 软浮点（`MR_CFG_ENABLE_FPU == 0`）：`128u` 字节（涵盖 `8B` 栈底哨兵 + `64B` 初始上下文帧 + `56B` 最小运行余量）；
+  - 硬件浮点（`MR_CFG_ENABLE_FPU == 1`）：`264u` 字节（涵盖 `8B` 栈底哨兵 + `200B` 完整浮点扩展帧 + `56B` 最小运行余量）。
+
+| `port/mr_port.h` 接口 | 职责契约 |
+|---|---|
+| `mr_port_irq_save(void)` | 屏蔽受管中断并返回先前状态字（Cortex-M4 读旧 `BASEPRI`、写 `MR_CFG_BASEPRI_MASK` 并执行 `ISB`） |
+| `mr_port_irq_restore(state)` | 将中断屏蔽状态恢复为 `state` |
+| `mr_port_is_in_isr(void)` | 当前处于中断/异常上下文返回 `true`（Cortex-M4 判定 `IPSR != 0`），线程态返回 `false` |
+| `mr_port_ctz32(bitmap)` | 返回非零 32 位位图最低置位比特序号 `0..31`（Cortex-M4 编译为 `RBIT + CLZ`） |
+| `mr_port_stack_init(...)` | 在 8B 对齐栈顶向下构造首次恢复所需的上下文伪栈帧，返回初始 `tcb->sp` |
+| `mr_port_start_first_task()` | Cortex-M4 锁 `SHPR3` 最低优后触发 `SVC 0`，重置 `MSP`、清 `FPCA=0` 并切入首任务 `PSP` |
+| `mr_port_yield(void)` | 请求一次上下文切换（Cortex-M4 置位 `SCB->ICSR = PENDSVSET`，线程态紧跟 `DSB + ISB`） |
+
+### 8.2 宿主机 `port/host_test` 纯 C99 单步状态机仿真规范
+
+为保证 `tests/host/` 100% 纯标准 C99 跨平台可编译（不耦合 Win32 线程/Fiber 或 POSIX 信号），并支持对异步切换中间窗口做精细白盒验证，`port/host_test` 遵循以下仿真模型：
+
+1. **可控中断与 ISR 状态模拟**：维护仿真寄存器变量 `s_sim_irq_masked` 与 `s_sim_in_isr`，提供测试专用控制接口 `mr_host_set_in_isr(bool in_isr)` 精确模拟外设中断进出。
+2. **双模 `PendSV` 仿真（即时交接 vs 异步延迟合并）**：
+   - **默认即时模式（线程态且未开延迟开关）**：`mr_port_yield()` 当场调用 `mr_sched_switch_context()` 完成 `curr -> next` 交接与 `DYING -> TERMINATED` 清标；
+   - **异步延迟模式（`s_sim_in_isr == true`、`s_sim_irq_masked != 0` 或显式开启 `mr_host_set_defer_pendsv(true)`）**：`mr_port_yield()` 仅置位 `s_sim_pendsv_pending = true`，**不立即切栈**！测试代码可在此窗口期模拟嵌套中断连续唤醒更高优任务刷新 `g_mr_next_tcb`、断言 `DYING` 任务在此窗口期内拒绝被重用，随后调用 `mr_host_flush_pendsv()`（或退出最外层模拟 ISR）一次性兑现硬件尾链交接，并立即调用 `mr_debug_verify_invariants()` 审计全局一致性。
+
+---
+
+## 9. 标准使用范式与安全代码模板
+
+### 9.1 静态栈声明、系统初始化与批量锁调度建任务
+
+```c
+#include "minirtos.h"
+
+static mr_task_t s_ctrl_tcb;
+static mr_task_t s_comm_tcb;
+static MR_STACK_DEFINE(s_ctrl_stack, 512u);
+static MR_STACK_DEFINE(s_comm_stack, 1024u);
+
+int main(void)
+{
+    board_hw_init();
+
+    if (mr_kernel_init() != MR_OK) {
+        for (;;) {}
+    }
+
+    /* 启动前处于 INITED 态，建高优任务仅挂入就绪表，不会提前触发切换 */
+    (void)mr_task_init(&s_comm_tcb, "comm", comm_entry, NULL, 10u,
+                       s_comm_stack, sizeof(s_comm_stack), 10u);
+    (void)mr_task_init(&s_ctrl_tcb, "ctrl", ctrl_entry, NULL, 2u,
+                       s_ctrl_stack, sizeof(s_ctrl_stack), 5u);
+
+    /* 启动调度器：自动挑出最高优先级的 ctrl (prio 2) 切入 PSP 运行 */
+    (void)mr_kernel_start();
+    return 0;
+}
+```
+
+### 9.2 运行期动态借还内存：他删即还 vs 自删安全等待
+
+```c
+/* 场景 A：管理任务他删工作任务 —— 返回 MR_OK 瞬间即可安全释放或原地重用 */
+if (mr_task_delete(&worker_tcb) == MR_OK) {
+    ext_sdram_free(worker_stack);
+}
+
+/* 场景 B：工作任务自删（调用 mr_task_exit() 或从 entry 函数直接 return）
+ * 旁观管理任务须确认状态已跨过 DYING 变为 TERMINATED 后，方可回收其内存 */
+if (mr_task_get_state(&self_exiting_tcb) == MR_TASK_STATE_TERMINATED) {
+    ext_sdram_free(self_exiting_stack);
+}
+```
+
+### 9.3 与芯片厂商 HAL 共用 `SysTick` 及硬件保底延时
+
+```c
+/* stm32f4xx_it.c：内核启动前 mr_tick_isr() 自动安全早退，与 HAL 零冲突 */
+void SysTick_Handler(void)
+{
+    HAL_IncTick();
+    mr_tick_isr();
+}
+
+/* 外设上电要求物理复位高电平至少保持 5ms（规避滴答末尾早醒陷阱） */
+sensor_reset_pin_high();
+(void)mr_task_delay(MR_MS_TO_TICKS_AT_LEAST(5u));
+sensor_reset_pin_low();
+```
+
+### 9.4 外设 ISR 紧急消息插队（`send_urgent_from_isr`）
+
+```c
+/* 过流保护或急停外部中断：O(1) 逆退队头插队，且无需传 woken 尾巴参数 */
+void EXTI0_IRQHandler(void)
+{
+    cmd_frame_t estop = { .type = CMD_EMERGENCY_STOP, .code = 0xFFu };
+    EXTI_ClearPendingBit(EXTI_Line0);
+    (void)mr_mq_send_urgent_from_isr(&g_cmd_mq, &estop);
+}
+```
