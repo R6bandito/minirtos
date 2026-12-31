@@ -87,4 +87,36 @@ if(MR_PORT STREQUAL "host_test")
     )
     target_compile_options(test_s2c_task_init_del PRIVATE ${MR_WARN_FLAGS})
     add_test(NAME test_s2c_task_init_del COMMAND test_s2c_task_init_del)
+
+    add_executable(test_s2c_task_exit tests/host/test_s2c_task_exit.c)
+    target_link_libraries(test_s2c_task_exit PRIVATE minirtos)
+    target_include_directories(test_s2c_task_exit
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/port/host_test"
+    )
+    target_compile_options(test_s2c_task_exit PRIVATE ${MR_WARN_FLAGS})
+    add_test(NAME test_s2c_task_exit COMMAND test_s2c_task_exit)
+
+    # Dedicated Level-2 invariant audit build (keeps default `minirtos` at Level 1)
+    add_library(minirtos_audit STATIC ${MR_CORE_SOURCES})
+    target_include_directories(minirtos_audit
+        PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${MR_PORT_INCLUDE_DIR}"
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_compile_definitions(minirtos_audit PUBLIC MR_CFG_CHECK_LEVEL=2)
+    target_compile_options(minirtos_audit PRIVATE ${MR_WARN_FLAGS})
+
+    add_executable(test_s2c_lifecycle_full tests/host/test_s2c_lifecycle_full.c)
+    target_link_libraries(test_s2c_lifecycle_full PRIVATE minirtos_audit)
+    target_include_directories(test_s2c_lifecycle_full
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/port/host_test"
+    )
+    target_compile_options(test_s2c_lifecycle_full PRIVATE ${MR_WARN_FLAGS})
+    add_test(NAME test_s2c_lifecycle_full COMMAND test_s2c_lifecycle_full)
 endif()

@@ -24,8 +24,8 @@ static void mr_idle_entry(void *arg) {
 }
 
 void mr_task_exit_trampoline(void) {
-    /* Full self-exit (mr_task_exit) replaces this fallback in Step 2-C. */
-    mr_panic(MR_PANIC_INTERNAL, g_mr_curr_tcb);
+    /* Entry point placed in initial LR: returning from task entry triggers self-exit. */
+    mr_task_exit();
 }
 
 const mr_task_t *mr_sched_get_idle_tcb(void) {
@@ -33,14 +33,12 @@ const mr_task_t *mr_sched_get_idle_tcb(void) {
 }
 
 /* Check whether `task` is currently registered on `g_mr_all_tasks`. */
-static bool task_in_all_list(const mr_task_t *task)
-{
+static bool task_in_all_list(const mr_task_t *task) {
     const mr_list_node_t *pos = g_mr_all_tasks.next;
     while (pos != &g_mr_all_tasks) {
         const mr_task_t *cur = MR_CONTAINER_OF(pos, mr_task_t, all_node);
-        if (cur == task) {
+        if (cur == task) 
             return true;
-        }
         pos = pos->next;
     }
     return false;
@@ -354,46 +352,271 @@ mr_err_t mr_task_delete(mr_task_t *task) {
     return MR_OK;
 }
 
-/* --- Step 2-C part 2 framework stubs (to be implemented next) --- */
+void mr_task_exit(void) {
+    mr_irq_state_t state;
+    mr_task_t     *self;
 
-void mr_task_exit(void)
-{
-    /* TODO(Step 2-C.2): check held_mutex_list, transition to DYING, reschedule. */
-    mr_panic(MR_PANIC_INTERNAL, g_mr_curr_tcb);
+    if (mr_port_is_in_isr()) {      /* Not Allowed in ISR. */
+        mr_panic(MR_PANIC_INTERNAL, g_mr_curr_tcb);
+        return;
+    }
+
+    state = mr_port_irq_save();
+    self  = g_mr_curr_tcb;
+
+    /* Idle task, unstarted kernel, double-exit DYING, or non-RUNNING state are illegal. */
+    if ((g_mr_kernel_state != MR_KERNEL_STATE_RUNNING) || (self == NULL) ||
+            (self == &s_idle_tcb) || (self->state != (uint8_t)MR_TASK_STATE_RUNNING)) {
+        mr_panic(MR_PANIC_INTERNAL, self);
+        mr_port_irq_restore(state);
+        return;
+    }
+
+    /* Exiting with scheduler locked would strand a DYING task off the ready queue. */
+    if (g_mr_sched_lock_nest > 0u) {
+        mr_panic(MR_PANIC_INTERNAL, self);
+        mr_port_irq_restore(state);
+        return;
+    }
+
+    /* Holding a mutex on self-exit violates data-invariant safety. */
+    if (!mr_list_empty(&self->held_mutex_list)) {
+        mr_panic(MR_PANIC_EXIT_WITH_MUTEX, self);
+        mr_port_irq_restore(state);
+        return;
+    }
+
+    /* Remove from scheduler & live registry while KEEPING magic alive until
+     * PendSV/mr_sched_switch_context() physically moves PSP off this stack. */
+    mr_readyq_remove(&g_mr_readyq, self);
+    mr_list_remove(&self->timer_node);
+    mr_list_remove(&self->all_node);
+
+    self->wait_obj = NULL;
+    self->wait_msg = NULL;
+    self->wait_err = MR_OK;
+    self->state    = (uint8_t)MR_TASK_STATE_DYING;
+
+    /* Latches PendSV while BASEPRI is raised; executes immediately upon restore(0). */
+    mr_sched_reschedule();
+    mr_port_irq_restore(state);
 }
 
-mr_err_t mr_task_yield(void)
-{
-    /* TODO(Step 2-C.2): validate context/lock, rotate ready list, reset slice, reschedule. */
-    return MR_ERR_STATE;
+mr_err_t mr_task_yield(void) {
+    mr_irq_state_t state;
+    mr_task_t     *self;
+
+    if (mr_port_is_in_isr()) 
+        return MR_ERR_ISR_CTX;
+
+    state = mr_port_irq_save();
+    self  = g_mr_curr_tcb;
+
+    if ((g_mr_kernel_state != MR_KERNEL_STATE_RUNNING) || (self == NULL) ||
+            (self->state != (uint8_t)MR_TASK_STATE_RUNNING) || (g_mr_sched_lock_nest > 0u)) {
+        mr_port_irq_restore(state);
+        return MR_ERR_STATE;
+    }
+
+    /* Reset current task quantum and rotate peer list left by 1 (O(1) FIFO). */
+    self->slice_rem = self->time_slice;
+    mr_readyq_rotate(&g_mr_readyq, self->eff_prio);
+    mr_sched_reschedule();
+
+    mr_port_irq_restore(state);
+    return MR_OK;
 }
 
-mr_task_t *mr_task_self(void)
-{
-    /* TODO(Step 2-C.2): finalize self query contract. */
+mr_task_t *mr_task_self(void) {
     return g_mr_curr_tcb;
 }
 
-mr_task_state_t mr_task_get_state(const mr_task_t *task)
-{
-    /* TODO(Step 2-C.2): add dirty-RAM safe liveness check before reading state. */
-    if (task == NULL) {
+mr_task_state_t mr_task_get_state(const mr_task_t *task) {
+    mr_irq_state_t  state;
+    mr_task_state_t task_state = MR_TASK_STATE_TERMINATED;
+
+    if (task == NULL) 
         return MR_TASK_STATE_TERMINATED;
-    }
-    return (mr_task_state_t)task->state;
+
+    state = mr_port_irq_save();
+    if ((g_mr_kernel_state != MR_KERNEL_STATE_UNINIT) && task_is_live(task)) 
+        task_state = (mr_task_state_t)task->state;
+    mr_port_irq_restore(state);
+    return task_state;
 }
 
-mr_err_t mr_task_check_stack_canary(const mr_task_t *task)
-{
-    /* TODO(Step 2-C.2): validate liveness & compare stack_base[0] with MR_STACK_CANARY_MAGIC. */
-    (void)task;
-    return MR_ERR_STATE;
+mr_err_t mr_task_check_stack_canary(const mr_task_t *task) {
+    mr_irq_state_t state;
+    bool           ok;
+    if (task == NULL) 
+        return MR_ERR_INVAL;
+
+    state = mr_port_irq_save();
+    if ((g_mr_kernel_state == MR_KERNEL_STATE_UNINIT) || !task_is_live(task) || (task->stack_base == NULL)) {
+        mr_port_irq_restore(state);
+        return MR_ERR_INVAL;
+    }
+
+    ok = (task->stack_base[0] == MR_STACK_CANARY_MAGIC);
+    mr_port_irq_restore(state);
+    return ok ? MR_OK : MR_ERR_STATE;
 }
 
 #if (MR_CFG_CHECK_LEVEL >= 2)
-mr_err_t mr_debug_verify_invariants(void)
-{
-    /* TODO(Step 2-C.2): audit invariants I1..I5 across readyq, Idle, curr, nodes & canaries. */
-    return MR_OK;
+mr_err_t mr_debug_verify_invariants(void) {
+    mr_irq_state_t        state;
+    uint32_t              p;
+    uint32_t              ready_count   = 0u;
+    uint32_t              seen_in_ready = 0u;
+    uint32_t              running_count = 0u;
+    const mr_list_node_t *pos;
+    mr_err_t              result        = MR_OK;
+
+    state = mr_port_irq_save();
+    if (g_mr_kernel_state == MR_KERNEL_STATE_UNINIT) {
+        result = MR_ERR_STATE;
+        goto out;
+    }
+
+    /* I2: Built-in Idle task permanently occupies prio 31 and stays runnable. */
+    if ((s_idle_tcb.magic != MR_TASK_MAGIC_ALIVE) ||
+        (s_idle_tcb.base_prio != MR_PRIO_IDLE) ||
+        (s_idle_tcb.eff_prio != MR_PRIO_IDLE) ||
+        ((s_idle_tcb.sched_flags & MR_TF_IDLE) == 0u) ||
+        ((s_idle_tcb.state != (uint8_t)MR_TASK_STATE_READY) &&
+         (s_idle_tcb.state != (uint8_t)MR_TASK_STATE_RUNNING)) ||
+        mr_list_is_linked(&s_idle_tcb.timer_node) ||
+        !mr_list_is_linked(&s_idle_tcb.sched_node) ||
+        ((g_mr_readyq.bitmap & ((uint32_t)1u << MR_PRIO_IDLE)) == 0u) ||
+        !task_in_all_list(&s_idle_tcb)) {
+        result = MR_ERR_STATE;
+        goto out;
+    }
+
+    /* I1: Ready bitmap bit `p` strictly matches non-emptiness of lists[p]. */
+    for (p = 0u; p < MR_PRIO_MAX; p++) {
+        const mr_list_node_t *head    = &g_mr_readyq.lists[p];
+        bool                  bit_set = ((g_mr_readyq.bitmap & ((uint32_t)1u << p)) != 0u);
+        bool                  empty   = mr_list_empty(head);
+
+        if (bit_set == empty) {
+            result = MR_ERR_STATE;
+            goto out;
+        }
+
+        if ((head->prev->next != head) || (head->next->prev != head)) {
+            result = MR_ERR_STATE;
+            goto out;
+        }
+
+        pos = head->next;
+        while (pos != head) {
+            const mr_task_t *t;
+            if ((pos->prev->next != pos) || (pos->next->prev != pos)) {
+                result = MR_ERR_STATE;
+                goto out;
+            }
+            t = MR_CONTAINER_OF(pos, mr_task_t, sched_node);
+            if ((t->magic != MR_TASK_MAGIC_ALIVE) ||
+                (t->eff_prio != p) ||
+                ((t->state != (uint8_t)MR_TASK_STATE_READY) &&
+                 (t->state != (uint8_t)MR_TASK_STATE_RUNNING)) ||
+                !task_in_all_list(t)) {
+                result = MR_ERR_STATE;
+                goto out;
+            }
+            ready_count++;
+            pos = pos->next;
+        }
+    }
+
+    /* I3, I4, I5: Walk global live task registry g_mr_all_tasks. */
+    if ((g_mr_all_tasks.prev->next != &g_mr_all_tasks) ||
+        (g_mr_all_tasks.next->prev != &g_mr_all_tasks)) {
+        result = MR_ERR_STATE;
+        goto out;
+    }
+
+    pos = g_mr_all_tasks.next;
+    while (pos != &g_mr_all_tasks) {
+        const mr_task_t *t;
+        if ((pos->prev->next != pos) || (pos->next->prev != pos)) {
+            result = MR_ERR_STATE;
+            goto out;
+        }
+        t = MR_CONTAINER_OF(pos, mr_task_t, all_node);
+
+        /* I5: Live magic & intact bottom-of-stack canary. */
+        if ((t->magic != MR_TASK_MAGIC_ALIVE) ||
+            (t->stack_base == NULL) ||
+            (t->stack_base[0] != MR_STACK_CANARY_MAGIC)) {
+            result = MR_ERR_STATE;
+            goto out;
+        }
+
+        /* I4: State vs intrusive node orthogonality. */
+        if (t->state == (uint8_t)MR_TASK_STATE_READY) {
+            if (!mr_list_is_linked(&t->sched_node) ||
+                mr_list_is_linked(&t->timer_node) ||
+                (t->wait_obj != NULL)) {
+                result = MR_ERR_STATE;
+                goto out;
+            }
+            seen_in_ready++;
+        } else if (t->state == (uint8_t)MR_TASK_STATE_RUNNING) {
+            running_count++;
+            if ((t != g_mr_curr_tcb) ||
+                !mr_list_is_linked(&t->sched_node) ||
+                mr_list_is_linked(&t->timer_node) ||
+                (t->wait_obj != NULL)) {
+                result = MR_ERR_STATE;
+                goto out;
+            }
+            seen_in_ready++;
+        } else if (t->state == (uint8_t)MR_TASK_STATE_BLOCKED) {
+            if ((t == &s_idle_tcb) ||
+                (!mr_list_is_linked(&t->timer_node) && (t->wait_obj == NULL))) {
+                result = MR_ERR_STATE;
+                goto out;
+            }
+        } else {
+            result = MR_ERR_STATE;
+            goto out;
+        }
+
+        pos = pos->next;
+    }
+
+    if (seen_in_ready != ready_count) {
+        result = MR_ERR_STATE;
+        goto out;
+    }
+
+    /* I3: Exact uniqueness of RUNNING task (including DYING transition window). */
+    if (g_mr_kernel_state == MR_KERNEL_STATE_INITED) {
+        if ((g_mr_curr_tcb != NULL) || (running_count != 0u)) {
+            result = MR_ERR_STATE;
+        }
+    } else if (g_mr_kernel_state == MR_KERNEL_STATE_RUNNING) {
+        if (g_mr_curr_tcb == NULL) {
+            result = MR_ERR_STATE;
+        } else if (g_mr_curr_tcb->state == (uint8_t)MR_TASK_STATE_DYING) {
+            if ((running_count != 0u) ||
+                (g_mr_curr_tcb->magic != MR_TASK_MAGIC_ALIVE) ||
+                mr_list_is_linked(&g_mr_curr_tcb->sched_node) ||
+                mr_list_is_linked(&g_mr_curr_tcb->all_node)) {
+                result = MR_ERR_STATE;
+            }
+        } else if ((running_count != 1u) ||
+                   (g_mr_curr_tcb->state != (uint8_t)MR_TASK_STATE_RUNNING)) {
+            result = MR_ERR_STATE;
+        }
+    } else {
+        result = MR_ERR_STATE;
+    }
+
+out:
+    mr_port_irq_restore(state);
+    return result;
 }
 #endif

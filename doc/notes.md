@@ -521,3 +521,49 @@ if (task->eff_prio < cur->eff_prio) {
 
 - **测试结果**：CTest **4/4 全绿**（`test_s1_layout_list` 203、`test_s2a_core_locks` 72、`test_s2b_sched_idle` 75、`test_s2c_task_init_del` 89，累计 **439 项断言 0 失败**），Cortex-M4 交叉编译零警告（内核全局固定 `.bss = 650 B`）。
 - **下次继续**：填完 Step 2-C 剩余 5 个函数（`mr_task_exit`、`mr_task_yield`、`mr_task_get_state`、`mr_task_check_stack_canary` 与 `I1~I5` 不变式自检器），收口 Step 2 后进入 Step 3（Cortex-M4 `BASEPRI` + `SVC/PendSV` 独立 `.S` 汇编）。
+
+---
+
+## 第七篇｜Step 2 收口实录：三大全局表分工、`sched_node` 共用真值表与审计闭环
+
+对应源码：[mr_sched.c](../src/mr_sched.c)、[test_s2c_task_exit.c](../tests/host/test_s2c_task_exit.c)、[test_s2c_lifecycle_full.c](../tests/host/test_s2c_lifecycle_full.c)、[CMakeLists.txt](../CMakeLists.txt)
+
+![Step 2 收口总图：三大全局表与专属 waitq 分工、节点去向真值表与 I1~I5 审计](images/s2c_final_nodes_and_exit.png)
+
+---
+
+### 1. 内核三大全局结构 vs 分散在 IPC 内部的 `mr_waitq_t`
+
+| 全局变量 | 大小 | 挂载节点 | 职责 |
+|---|---|---|---|
+| **`g_mr_readyq`** | `260 B` | `tcb->sched_node` | **就绪队列**：32 级位图 + 32 条双向循环链表，只装 `READY` / `RUNNING` 任务，用于 `O(1)` 寻优 |
+| **`g_mr_tick_list`** | `8 B` | `tcb->timer_node` | **延时/超时队列**：按 `wake_tick` 排序，只装正在 `delay` 或带超时等待的任务 |
+| **`g_mr_all_tasks`** | `8 B` | `tcb->all_node` | **全局存活任务“花名册”**：从 `init` 创建到彻底销毁，无论就绪、运行还是睡眠，全程常驻在册 |
+
+- **为什么不设全局“总阻塞队列”？** 因为每个同步对象各自持有专属的 8B `mr_waitq_t`（`mr_sem_t` 1 个、`mr_mutex_t` 1 个、`mr_mq_t` 收/发 2 个），释放信号量时只需 `O(1)` 唤醒 `sem->waitq` 队首，绝不扫描全系统其他睡眠任务。
+- **为什么需要 `g_mr_all_tasks` 花名册（仅 8B 表头）？**
+  1. `magic` 偶然撞车时，100% 区分“真活任务”与“SDRAM 随机脏数据”；
+  2. `mr_debug_verify_invariants()` 沿花名册逐个审计金丝雀与状态/节点正交性；
+  3. 为二期栈高水位巡检、CPU 占用率统计、`ps` 任务列表打印提供天然底座。
+
+### 2. `sched_node` 是就绪与阻塞共用的互斥插头
+
+| 任务此刻场景 | `sched_node` 去向 | `timer_node` 去向 | `all_node` 去向 |
+|---|---|---|---|
+| 就绪 / 运行（`READY` / `RUNNING`） | `g_mr_readyq.lists[eff_prio]` | 游离自环 | `g_mr_all_tasks` |
+| 纯睡觉（`mr_task_delay(50)`） | 游离自环 | `g_mr_tick_list` | `g_mr_all_tasks` |
+| 死等资源（`sem_take(MR_WAIT_FOREVER)`） | `sem->waitq.list` | 游离自环 | `g_mr_all_tasks` |
+| 带超时等资源（`sem_take(100)`） | `sem->waitq.list` | `g_mr_tick_list`（双链并挂） | `g_mr_all_tasks` |
+| 自删过渡（`DYING` 等 `PendSV`） | 游离自环 | 游离自环 | 已摘除（靠 `magic + curr` 护航） |
+
+---
+
+### 3. Step 2 收口 5 项实现与验证结果
+
+1. **`mr_task_exit()` + `mr_task_exit_trampoline()`**：拦截 ISR / 未运行 / `Idle` / `sched_lock > 0` / 重复自删（`MR_PANIC_INTERNAL`）与持锁自删（`MR_PANIC_EXIT_WITH_MUTEX`）；保留 `magic` 置 `DYING`，待 `PendSV` 切离 `PSP` 后清零归还；`return` 跳板直连 `mr_task_exit()`。
+2. **`mr_task_yield()`**：拦截 ISR / 未运行 / `sched_lock > 0`，重置 `slice_rem = time_slice`，左旋同级链表并触发重调度（同级单任务免切栈）。
+3. **`mr_task_self()` & `mr_task_get_state()`**：`get_state()` 在硬临界区内经 `task_is_live()` 核验，对脏内存/撞车魔数安全返回 `TERMINATED`，对 `DYING` 窗口准确返回 `MR_TASK_STATE_DYING`。
+4. **`mr_task_check_stack_canary()`**：主动体检存活任务 `stack_base[0]` 金丝雀完整性。
+5. **`mr_debug_verify_invariants()`（`I1 ~ I5`）**：在 `CMakeLists.txt` 中建立独立 `minirtos_audit` 静态库（`-DMR_CFG_CHECK_LEVEL=2`），保持默认生产库为 `Level 1`；故障注入单测已证实可精确抓获 **I1（位图失步）、I3（双 `RUNNING`）、I4（悬空 `wait_obj`）、I5（金丝雀损坏）**。
+
+> **Step 2 里程碑验收**：CTest **6/6 全部通过**（`test_s1_layout_list` 203、`test_s2a_core_locks` 72、`test_s2b_sched_idle` 75、`test_s2c_task_init_del` 89、`test_s2c_task_exit` 70、`test_s2c_lifecycle_full` 76，累计 **585 项断言 0 失败**），Cortex-M4 交叉编译零警告。下一步进入 **Step 3：Cortex-M4 硬件移植层与独立 `.S` 汇编上下文切换**。

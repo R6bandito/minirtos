@@ -9,8 +9,8 @@
 | 步骤 | 模块主题 | 核心产出 | 当前状态 |
 |---|---|---|---|
 | **Step 1** | 工程底座、TCB 内存契约与队列原语 | CMake 双目标构建、92B TCB 布局、侵入式双链表、32 级位图、有序等待/防回绕延时原语 | **已完成** |
-| **Step 2** | 调度决策大脑、两级并发锁与任务生灭 | `mr_api.h`、双指针延迟切换协议、硬临界区/调度锁、`init/delete/exit/yield`、`host_test` 仿真桩 | **待展开（当前目标）** |
-| **Step 3** | Cortex-M4 硬件移植层与汇编上下文切换 | 64B 初始伪栈帧、`BASEPRI` 屏蔽、`SVC_Handler`、`PendSV_Handler`（含 `DYING` 切栈后清标） | 待开始 |
+| **Step 2** | 调度决策大脑、两级并发锁与任务生灭 | `mr_api.h`、双指针延迟切换协议、硬临界区/调度锁、`init/delete/exit/yield`、`I1~I5` 体检器、`host_test` 仿真桩 | **已完成（6/6 测试 585/585）** |
+| **Step 3** | Cortex-M4 硬件移植层与汇编上下文切换 | 64B 初始伪栈帧、`BASEPRI` 屏蔽、`SVC_Handler`、`PendSV_Handler`（含 `DYING` 切栈后清标） | **待展开（当前目标）** |
 | **Step 4** | `SysTick` 时基推进、时间片与延时闭环 | `mr_tick.c`、`mr_task_delay`、时间片递减轮转、32 位回绕延时单测、Cortex-M4 最小多任务跑通 | 待开始 |
 | **Step 5** | 统一等待底座、信号量与定长环形消息队列 | `mr_waitq.c`、`mr_sem.c`、`mr_mq.c` 及显式拆分的 `*_from_isr` 接口与边界单测 | 待开始 |
 | **Step 6** | 非递归互斥量与优先级继承状态机 | `mr_mutex.c`（有界链式提权、单任务持多锁逐级回退、等锁超时/被删动态降权）及反转对抗单测 | 待开始 |
@@ -44,12 +44,12 @@
 - [x] **两级并发保护**：
   - 硬临界区：`mr_irq_save(void)` / `mr_irq_restore(mr_irq_state_t state)`（局部变量保存恢复，与 `minibuf` `MB_CRIT_ENTER` 同构，线程与 ISR 通用）
   - 调度器锁：`mr_sched_lock(void)` / `mr_sched_unlock(void)`（不关中断、仅推迟切换；锁定期间调任何阻塞接口一律同步拒绝返 `MR_ERR_STATE`；禁 ISR 调用）
-- [ ] **任务生命周期与调度**（已声明完整框架；已完成 `init` / `delete`）：
+- [x] **任务生命周期与调度**（Step 2 全数收口）：
   - [x] `mr_task_init(tcb, name, entry, arg, prio, stack_buf, stack_bytes, time_slice)`
   - [x] `mr_task_delete(mr_task_t *task)`（**专职他删**：返回 `MR_OK` 瞬间内存即安全归还调用方）
-  - [ ] `mr_task_exit(void)`（**专职自删**：主动退出当前任务，经 `DYING` 态由切换层安全释放）
-  - [ ] `mr_task_yield(void)`（主动让出处理器给同优先级伙伴任务）
-  - [ ] 查询与诊断：`mr_task_self(void)`、`mr_task_get_state(const mr_task_t *task)`、`mr_task_check_stack_canary(const mr_task_t *task)`
+  - [x] `mr_task_exit(void)`（**专职自删**：主动退出当前任务，经 `DYING` 态由切换层安全释放）
+  - [x] `mr_task_yield(void)`（主动让出处理器给同优先级伙伴任务）
+  - [x] 查询与诊断：`mr_task_self(void)`、`mr_task_get_state(const mr_task_t *task)`（兼容脏内存安全查询）、`mr_task_check_stack_canary(const mr_task_t *task)`
 
 ### 2.3 内核全局实例、内置 Idle 与调度器锁（`src/mr_internal.h` + `src/mr_kernel.c`）
 - [x] 定义内核生命周期枚举（`MR_KERNEL_UNINIT` / `MR_KERNEL_INITED` / `MR_KERNEL_RUNNING`）
@@ -76,27 +76,20 @@
   - 拦截 ISR 调用（`MR_ERR_ISR_CTX`）、空指针或禁删 `&s_idle_tcb`（`MR_ERR_INVAL`）、目标未存活或处于 `DYING`（`MR_ERR_STATE`）
   - 拦截传入 `curr` 自身或正持有互斥量的任务（返 `MR_ERR_BUSY`，物理杜绝调用方在自身运行栈上误调 `free`）
   - 摘除 `sched_node` / `timer_node` / `all_node`，清零 `magic = 0`、置 `TERMINATED`
-- [ ] **`mr_task_exit()` 与退出跳板实现（专职自删）**：
-  - 摘除就绪表与 `g_mr_all_tasks` 节点，状态置为 `DYING`（保留 `magic` 直至切栈完成），触发 `mr_sched_reschedule()`
-- [ ] **`mr_task_yield()` 实现**：
-  - 拦截 ISR 调用与调度锁锁定态；同级就绪链左旋 `mr_readyq_rotate`、重置 `slice_rem` 并重调度
+- [x] **`mr_task_exit()` 与退出跳板实现（专职自删）**：
+  - 拦截 ISR / 未运行 / `Idle` / `sched_lock > 0` / 重复自删（`MR_PANIC_INTERNAL`），拦截持锁自删（`MR_PANIC_EXIT_WITH_MUTEX`）
+  - 摘除就绪表与 `g_mr_all_tasks` 节点，状态置为 `DYING`（保留 `magic` 直至切栈完成），触发 `mr_sched_reschedule()` 并接通 `mr_task_exit_trampoline()`
+- [x] **`mr_task_yield()` 实现**：
+  - 拦截 ISR 调用（`MR_ERR_ISR_CTX`）与未运行/调度锁锁定态（`MR_ERR_STATE`）；重置 `slice_rem`、同级就绪链左旋 `mr_readyq_rotate` 并重调度
 
 ### 2.5 宿主机仿真移植层与双目标编译适配（`port/host_test/` & `port/cortex_m4/`）
 - [x] 编写 `port/host_test/mr_port_host.c`（及测试辅助控制头 `mr_port_host.h`）：支持模拟中断掩码保存恢复、模拟进出 ISR 上下文、支持**即时切换**与**延迟 PendSV（模拟多次抢占合并）**两种测试驱动模式
 - [x] 编写 `port/cortex_m4/mr_port_cm4_stub.c` 最小编译占位桩（Step 3 替换为真实 `BASEPRI` 与汇编），确保 Step 2 阶段 `.\build.ps1 -Target all` 双目标继续 100% 零警告构建通过
 
 ### 2.6 Step 2 单元测试与原理笔记沉淀
-- [ ] 在 `MR_CFG_CHECK_LEVEL >= 2` 下实现初版 `mr_debug_verify_invariants()`（覆盖调度与生命周期不变式 `I1 ~ I5`，Step 4~6 逐步扩充至 `I10`）
-- [ ] 编写并跑通 `tests/host/test_s2_sched_lifecycle.c`：
-  - 用例 1：内核初始化、内置 Idle 兜底与 `mr_kernel_start()` 首任务切入
-  - 用例 2：多优先级抢占，以及“关中断/ISR 期间连续唤醒多个高优任务，延迟 PendSV 合并只切一次最高优”验证
-  - 用例 3：`mr_sched_lock()` 嵌套期间唤醒高优任务不切换，最外层 `unlock()` 瞬间补发抢占
-  - 用例 4：同优先级 3 任务 `mr_task_yield()` 轮转次序验证
-  - 用例 5：全 `0xA5` 脏内存及伪造 `magic` 脏内存 `mr_task_init` 放行 vs 活任务二次 `init` 返回 `MR_ERR_BUSY`
-  - 用例 6：他删立即原地复用 TCB/栈 vs 自删 `DYING` 在切换前拒绝重用、切换完成后安全原地重用
-  - 用例 7：栈未 8B 对齐（`MR_ERR_ALIGN`）、栈过小（`MR_ERR_SIZE`）、删自身/删 Idle/ISR 误调等错误码全覆盖
-  - 用例 8：故意踩坏 `stack_base[0]` 验证 `mr_task_check_stack_canary()` 检测告警
-- [ ] 绘制 Step 2 高清 PNG 原理图存入 `doc/images/` 并更新 [notes.md](notes.md)（双指针延迟切换时序图 + 他删/自删内存归还边界图）
+- [x] 在 `MR_CFG_CHECK_LEVEL >= 2` 下实现初版 `mr_debug_verify_invariants()`（覆盖调度与生命周期不变式 `I1 ~ I5`，并建独立 `minirtos_audit` 静态库靶点验证，不影响默认 `Level 1`）
+- [x] 编写并跑通分步单测套件 `test_s2a_core_locks`（72）、`test_s2b_sched_idle`（75）、`test_s2c_task_init_del`（89）、`test_s2c_task_exit`（70）、`test_s2c_lifecycle_full`（76），覆盖全部 8 类剧本及 `I1/I3/I4/I5` 故障注入
+- [x] 绘制 Step 2 系列高清 PNG 原理图（`s2a_*`、`s2b_*`、`s2c_*`）存入 `doc/images/` 并同步更新 [notes.md](notes.md)（第三~六篇）
 
 ---
 
