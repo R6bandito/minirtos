@@ -258,4 +258,17 @@ void mr_sched_switch_context(void);
 /* Expose built-in Idle TCB pointer only for unit-test white-box assertions. */
 const mr_task_t *mr_sched_get_idle_tcb(void);
 
+/* ==========================================================================
+ * 6. Shared IPC Wait Queue Engine (defined in src/mr_waitq.c)
+ * ========================================================================== */
+
+/* Validate current task & timeout before blocking (caller holds hard crit). */
+mr_err_t   mr_waitq_prepare_block(mr_tick_t timeout);
+
+/* Block current RUNNING task on `wq` (and `g_mr_tick_list` if finite timeout). */
+void       mr_waitq_block_current(mr_waitq_t *wq, void *wait_obj, mr_tick_t timeout);
+
+/* Wake highest-priority task on `wq`, removing optional timer_node; NULL if empty. */
+mr_task_t *mr_waitq_wake_one(mr_waitq_t *wq, mr_err_t wake_err);
+
 #endif /* MR_INTERNAL_H */

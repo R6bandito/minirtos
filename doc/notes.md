@@ -989,3 +989,67 @@ mr_port_irq_restore(s);                  /* 开中断 */
 - **CTest 7/7 全部通过**（新增 `test_s4_tick_delay` **156 passed, 0 failed**，累计 **741 项断言 0 失败**），覆盖早退、`MR_MS_TO_TICKS_AT_LEAST(ms)`、错拍/同拍 FIFO、`0xFFFFFFF0 -> 0x00000010` 32 位跨零回绕、单任务免切栈、高优抢占保 `slice_rem`、同拍唤醒+到期轮转、`sched_lock` 内推进与延迟切栈、带超时等待模拟及 **`I7` 不变式故障注入**。
 - **体积（Cortex-M4 ARMGCC 0 警告）**：`mr_tick.c.obj` = **`text 1232 B` / `data 0 B` / `bss 0 B`**（零新增静态 RAM）。
 - **下一步**：进入 **Step 5（`mr_waitq.c`、`mr_sem.c`、`mr_mq.c` 双向阻塞与 `send_urgent` 紧急插队）**。
+
+---
+
+## 第十一篇｜Step 5-A/5-B 实录：四类队列全景接线、`mr_waitq` 双链管家与信号量令牌直交
+
+对应源码：[mr_waitq.c](../src/mr_waitq.c)、[mr_sem.c](../src/mr_sem.c)、[mr_mq.c](../src/mr_mq.c)（骨架）、[test_s5a_waitq.c](../tests/host/test_s5a_waitq.c)、[test_s5b_sem.c](../tests/host/test_s5b_sem.c)
+
+![全景理清：一颗 TCB 的三颗插头节点 vs 内核四类链表队列](images/s5b_all_queues_and_waitq_map.png)
+
+---
+
+### 1. 两个重要架构决策
+
+1. **为什么把 `mailbox` 合并进 `mr_mq`，不另起炉灶？**
+   - `mailbox`（RT-Thread 风格）本质就是 **`msg_size = sizeof(void *)`（32 位下 4B）的特化版 `mr_mq`**；
+   - 合并后 **0 行重复代码、0 字节额外 RAM/Flash**，将来传 `minibuf` 描述符指针直接用 `mr_mq_init(&mb, buf, sizeof(void *), cap)` 即可（若未来需要“1 格覆盖式邮箱”，也只需补一个极薄 `overwrite` 接口）。
+2. **为什么 Phase 1 暂不实现 `mr_tick_advance(delta)`？**
+   - 当前无 `STOP` 深睡需求，避免提前暴露易误用的补 tick 接口；因 `tick_wake_expired(now)` 已独立抽离且底层是绝对 `wake_tick` 链，未来 Phase 2 做 Tickless Idle 时只需在 `mr_idle_hook_set()` 回调里读取 `LPTIM` 实睡时间并补 ~20 行 `mr_tick_advance(delta)` 即可。
+
+---
+
+### 2. 彻底理清：TCB 三颗插头节点 vs 内核四类链表插座
+
+| TCB 内嵌插头（各 8B） | 能插进的链表插座 | 物理规矩 |
+|---|---|---|
+| **`sched_node`** | **`g_mr_readyq`**（全局，260B）<br>**或** IPC 专属 **`waitq`**（`sem`/`mutex`/`mq`，各 8B） | **二选一互斥！** 要么排队等 CPU，要么在某个 IPC 门口等资源（**没有全局“总阻塞队列”**） |
+| **`timer_node`** | **`g_mr_tick_list`**（全局，8B，按 `wake_tick` 排序） | **可选并挂！** 仅 `delay(n)` 或**带超时**等 IPC 时才插上 |
+| **`all_node`** | **`g_mr_all_tasks`**（全局，8B 花名册） | **全程常驻不拔！** 防脏内存撞车 + 不变式全量体检 |
+
+#### `Task_A` 调用 `mr_sem_take(&g_sem, 50)` 的三帧慢动作
+1. **运行中（`RUNNING`）**：`sched_node` 在 `g_mr_readyq`，`timer_node` 空着，`all_node` 在花名册。
+2. **无令牌睡眠（`BLOCKED`）**：`sched_node` 从 `readyq` 拔下插进 `g_sem.waitq`；`timer_node` 插进 `g_mr_tick_list`（**双链并挂**）；`wait_obj = &g_sem`；`all_node` 不动。
+3. **二选一醒来（`READY`）**：
+   - `mr_sem_give()` 先到 → `mr_waitq_wake_one()` 把 `sched_node` 拔回 `readyq`，**顺手拔掉 `timer_node`**，`wait_err = MR_OK`；
+   - 50 拍先到 → `mr_tick_isr()` 把 `timer_node` 拔掉，**顺手把 `sched_node` 从 `waitq` 拔回 `readyq`**，`wait_err = MR_ERR_TIMEOUT`。
+
+#### 分清代码里 3 个 `waitq` 名字
+- **`mr_waitq_t`**（类型，8B）：嵌在 IPC 结构体里的普通双向循环链表头（`sem` 1 个、`mutex` 1 个、`mq` 收/发 2 个）。
+- **`mr_waitq_insert()`**（`mr_internal.h` 小工具）：只管按 `eff_prio` 升序把 `sched_node` 塞进某条 `mr_waitq_t`。
+- **`src/mr_waitq.c`**（**双链协同管家**）：统一封装 `prepare_block` / `block_current` / `wake_one`，协调 `readyq`、`waitq` 与可选 `tick_list`，供 `sem`/`mutex`/`mq` 零重复复用。
+
+---
+
+### 3. 两个容易忽略的硬核细节
+
+1. **`MR_TF_MQ_URGENT` 是“一次性寄件标签”**：
+   - 仅在 `mr_mq_send_urgent()` 撞上满队列被迫阻塞等待时置位；
+   - **谁挂起谁贴标，谁唤醒谁撕标**：除了正常唤醒路径要读取并清标，**超时唤醒（`mr_tick.c`）也必须顺手清掉 `MR_TF_MQ_URGENT`**，否则下次该任务调普通 `mr_mq_send()` 遇满队列阻塞时会发生“幽灵插队”。
+   - 这也是为何 `mr_waitq_wake_one()` 刻意**不碰** `MR_TF_MQ_URGENT`，留给 `mr_mq.c` 在唤醒后先读取再清除（保持 `mr_waitq.c` 对所有 IPC 通用）。
+2. **`mr_sem` 的令牌直交（Direct Handoff，防偷票竞态）**：
+   - `sem_give_core()` 发现 `sem->waitq` 非空时，**绝不先 `count++` 再让被唤醒任务自己去抢减**，而是保持 `count == 0` 直接把令牌交给队首最高优等待者，杜绝第三个高优任务半路偷票。
+   - 配合 32 位魔数 `MR_SEM_MAGIC_INIT`（`"MRSM"`）防重复 `init`（`MR_ERR_BUSY`）与保守 `deinit`（有等待者返 `MR_ERR_BUSY`）。
+
+---
+
+### 4. Step 5-A / 5-B 实测验证账本
+
+- **CTest 9/9 全部通过**（`0.13s`，累计 **906 项断言 0 失败**）：
+  - `test_s5a_waitq`：**68 passed, 0 failed**
+  - `test_s5b_sem`：**97 passed, 0 failed**
+- **Cortex-M4 体积（0 警告）**：
+  - `mr_waitq.c.obj`：**`text 936 B / data 0 B / bss 0 B`**
+  - `mr_sem.c.obj`：**`text 856 B / data 0 B / bss 0 B`**
+- **下一步**：**Step 5-C（实装 `src/mr_mq.c`：双向阻塞背压 + `wait_msg` 直拷 + `head-1` 紧急插队 + 兼任 Mailbox + `I10` 环形队列审计）**。

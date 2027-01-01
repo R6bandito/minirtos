@@ -12,7 +12,7 @@
 | **Step 2** | 调度决策大脑、两级并发锁与任务生灭 | `mr_api.h`、双指针延迟切换协议、硬临界区/调度锁、`init/delete/exit/yield`、`I1~I5` 体检器、`host_test` 仿真桩 | **已完成（6/6 测试 585/585）** |
 | **Step 3** | Cortex-M4 硬件移植层与汇编上下文切换 | 64B 初始伪栈帧、`BASEPRI` 屏蔽、`SVC_Handler`、`PendSV_Handler`（含 `DYING` 切栈后清标） | **已完成（148B 汇编 + 双目标 0 警告 + 笔记配图齐全）** |
 | **Step 4** | `SysTick` 时基推进、时间片与延时闭环 | `mr_tick.c`、`mr_task_delay`、时间片递减轮转、32 位回绕延时单测、`I7` 审计 | **已完成（7/7 测试 741/741）** |
-| **Step 5** | 统一等待底座、信号量与定长环形消息队列 | `mr_waitq.c`、`mr_sem.c`、`mr_mq.c` 及显式拆分的 `*_from_isr` 接口与边界单测 | **待展开（下一步）** |
+| **Step 5** | 统一等待底座、信号量与定长环形消息队列 | `mr_waitq.c`、`mr_sem.c`、`mr_mq.c` 及显式拆分的 `*_from_isr` 接口与边界单测 | **进行中（5-A / 5-B 已完成，9/9 测试 906/906）** |
 | **Step 6** | 非递归互斥量与优先级继承状态机 | `mr_mutex.c`（有界链式提权、单任务持多锁逐级回退、等锁超时/被删动态降权）及反转对抗单测 | 待开始 |
 | **Step 7** | Cortex-M4 综合压测 Demo 与一期手册收口 | 高频中断发帧 + 流水线 + 锁对抗 + 全寄存器自检压测（百万次切换零差错）、`manual.md` / `porting.md` | 待开始 |
 
@@ -104,10 +104,10 @@
   - [x] 公开 `mr_tick_isr(void)`（解耦 `SysTick_Handler` 方便与 `HAL_IncTick` / `TIMx` / `LPTIM` 共存，未 `RUNNING` 前安全早退）、`mr_tick_get(void)` 及 `MR_MS_TO_TICKS_AT_LEAST(ms)` 保底换算宏
   - [x] 实现内部可复用 `tick_wake_expired(now)`（兼容未来 `mr_tick_advance(delta)` / Tickless Idle）、时间片防饥饿递减轮转与 `mr_task_delay()`（拦 ISR / `sched_lock > 0` / `Idle` / 超半空间）
   - [x] 增强 `mr_debug_verify_invariants()` 支持 `I7`，完成 `test_s4_tick_delay`（156 断言含 `0xFFFFFFF0 -> 0x00000010` 跨零回绕、高优抢占保 `slice_rem` 与故障注入）
-- **Step 5（等待队列、信号量与双向阻塞/紧急插队消息队列）**：
-  - [ ] 实现 `mr_waitq`，并为 `sem` / `mutex` / `mq` 统一加入 `32-bit magic` 校验与克制销毁 `mr_*_deinit()`（有等待者或持锁时返 `MR_ERR_BUSY`）
-  - [ ] 实现计数信号量 `mr_sem`（`init` / `deinit` / `take` / `give` / `give_from_isr`）
-  - [ ] 实现定长环形缓冲消息队列 `mr_mq`：配 `recv_waitq` + `send_waitq` 支持线程态双向阻塞背压与阻塞直拷；实现 **`mr_mq_send_urgent` / `mr_mq_send_urgent_from_isr`**（`head` 逆退 `O(1)` 抢占队头 + 满队列阻塞 `MR_TF_MQ_URGENT` 保序）
+- **Step 5（等待队列、信号量与双向阻塞/紧急插队消息队列，合并 Mailbox 进 `mr_mq`）**：
+  - [x] **Step 5-A**：实现统一等待底座 `src/mr_waitq.c`（`prepare_block` / `block_current` / `wake_one`）、补齐 `mr_api.h` 声明与 `mr_sem.c`/`mr_mq.c` 骨架，跑通 `test_s5a_waitq`（68 断言）
+  - [x] **Step 5-B**：实现计数/二值信号量 `src/mr_sem.c`（魔数防重 `init`、保守 `deinit`、令牌直交防偷票、线程/`*_from_isr` 拆分），跑通 `test_s5b_sem`（97 断言）并绘制四类队列全景图
+  - [ ] **Step 5-C**：实现定长环形缓冲消息队列 `src/mr_mq.c`（兼任 `msg_size = sizeof(void *)` 零拷贝 Mailbox；配 `recv_waitq` + `send_waitq` 双向阻塞直拷、`head-1` `O(1)` `send_urgent` + `MR_TF_MQ_URGENT` 保序、`I10` 环形队列审计）与 `test_s5c_mq`
 - **Step 6（非递归互斥量与优先级继承）**：
   - [ ] 实现统一优先级更新原语 `mr_task_update_eff_prio()`（含阻塞在 `mr_waitq` 中任务的动态摘链重排；一期不开放外部 `mr_task_prio_set`）
   - [ ] 实现 `mr_mutex` 优先级继承（上限 8 层链式传递、持多锁逐级回退、等待者超时/被他删动态降权）与反转对抗单测

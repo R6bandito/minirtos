@@ -21,6 +21,9 @@ set(MR_CORE_SOURCES
     src/mr_kernel.c
     src/mr_sched.c
     src/mr_tick.c
+    src/mr_waitq.c
+    src/mr_sem.c
+    src/mr_mq.c
 )
 
 if(MR_PORT STREQUAL "cortex_m4")
@@ -131,4 +134,24 @@ if(MR_PORT STREQUAL "host_test")
     )
     target_compile_options(test_s4_tick_delay PRIVATE ${MR_WARN_FLAGS})
     add_test(NAME test_s4_tick_delay COMMAND test_s4_tick_delay)
+
+    add_executable(test_s5a_waitq tests/host/test_s5a_waitq.c)
+    target_link_libraries(test_s5a_waitq PRIVATE minirtos_audit)
+    target_include_directories(test_s5a_waitq
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/port/host_test"
+    )
+    target_compile_options(test_s5a_waitq PRIVATE ${MR_WARN_FLAGS})
+    add_test(NAME test_s5a_waitq COMMAND test_s5a_waitq)
+
+    add_executable(test_s5b_sem tests/host/test_s5b_sem.c)
+    target_link_libraries(test_s5b_sem PRIVATE minirtos_audit)
+    target_include_directories(test_s5b_sem
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/port/host_test"
+    )
+    target_compile_options(test_s5b_sem PRIVATE ${MR_WARN_FLAGS})
+    add_test(NAME test_s5b_sem COMMAND test_s5b_sem)
 endif()

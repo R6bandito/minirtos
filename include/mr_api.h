@@ -121,7 +121,37 @@ mr_tick_t         mr_tick_get(void);
 mr_err_t          mr_task_delay(mr_tick_t ticks);
 
 /* ==========================================================================
- * 5. Debug Invariant Audit (MR_CFG_CHECK_LEVEL >= 2)
+ * 5. Counting / Binary Semaphore (Step 5-B)
+ * ========================================================================== */
+
+mr_err_t          mr_sem_init(mr_sem_t *sem, uint32_t init_count, uint32_t max_count);
+mr_err_t          mr_sem_deinit(mr_sem_t *sem);
+mr_err_t          mr_sem_take(mr_sem_t *sem, mr_tick_t timeout);
+mr_err_t          mr_sem_give(mr_sem_t *sem);
+mr_err_t          mr_sem_give_from_isr(mr_sem_t *sem);
+mr_err_t          mr_sem_get_count(const mr_sem_t *sem, uint32_t *out_count);
+
+/* ==========================================================================
+ * 6. Fixed-Slot Ring Message Queue & Zero-Copy Mailbox (Step 5-C)
+ *
+ * Tip: To use as a pointer mailbox (RT-Thread style), initialize with
+ * `msg_size = sizeof(void *)` and pass pointer addresses into send/recv.
+ * ========================================================================== */
+
+mr_err_t          mr_mq_init(mr_mq_t *mq, void *msg_buf, uint32_t msg_size, uint16_t capacity);
+mr_err_t          mr_mq_deinit(mr_mq_t *mq);
+
+mr_err_t          mr_mq_send(mr_mq_t *mq, const void *msg, mr_tick_t timeout);
+mr_err_t          mr_mq_send_urgent(mr_mq_t *mq, const void *msg, mr_tick_t timeout);
+mr_err_t          mr_mq_recv(mr_mq_t *mq, void *out_msg, mr_tick_t timeout);
+
+mr_err_t          mr_mq_send_from_isr(mr_mq_t *mq, const void *msg);
+mr_err_t          mr_mq_send_urgent_from_isr(mr_mq_t *mq, const void *msg);
+mr_err_t          mr_mq_recv_from_isr(mr_mq_t *mq, void *out_msg);
+mr_err_t          mr_mq_get_count(const mr_mq_t *mq, uint16_t *out_count);
+
+/* ==========================================================================
+ * 7. Debug Invariant Audit (MR_CFG_CHECK_LEVEL >= 2)
  * ========================================================================== */
 
 #if (MR_CFG_CHECK_LEVEL >= 2)
