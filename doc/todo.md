@@ -10,8 +10,8 @@
 |---|---|---|---|
 | **Step 1** | 工程底座、TCB 内存契约与队列原语 | CMake 双目标构建、92B TCB 布局、侵入式双链表、32 级位图、有序等待/防回绕延时原语 | **已完成** |
 | **Step 2** | 调度决策大脑、两级并发锁与任务生灭 | `mr_api.h`、双指针延迟切换协议、硬临界区/调度锁、`init/delete/exit/yield`、`I1~I5` 体检器、`host_test` 仿真桩 | **已完成（6/6 测试 585/585）** |
-| **Step 3** | Cortex-M4 硬件移植层与汇编上下文切换 | 64B 初始伪栈帧、`BASEPRI` 屏蔽、`SVC_Handler`、`PendSV_Handler`（含 `DYING` 切栈后清标） | **待展开（当前目标）** |
-| **Step 4** | `SysTick` 时基推进、时间片与延时闭环 | `mr_tick.c`、`mr_task_delay`、时间片递减轮转、32 位回绕延时单测、Cortex-M4 最小多任务跑通 | 待开始 |
+| **Step 3** | Cortex-M4 硬件移植层与汇编上下文切换 | 64B 初始伪栈帧、`BASEPRI` 屏蔽、`SVC_Handler`、`PendSV_Handler`（含 `DYING` 切栈后清标） | **已完成（148B 汇编 + 双目标 0 警告 + 笔记配图齐全）** |
+| **Step 4** | `SysTick` 时基推进、时间片与延时闭环 | `mr_tick.c`、`mr_task_delay`、时间片递减轮转、32 位回绕延时单测、Cortex-M4 最小多任务跑通 | **待展开（下一步）** |
 | **Step 5** | 统一等待底座、信号量与定长环形消息队列 | `mr_waitq.c`、`mr_sem.c`、`mr_mq.c` 及显式拆分的 `*_from_isr` 接口与边界单测 | 待开始 |
 | **Step 6** | 非递归互斥量与优先级继承状态机 | `mr_mutex.c`（有界链式提权、单任务持多锁逐级回退、等锁超时/被删动态降权）及反转对抗单测 | 待开始 |
 | **Step 7** | Cortex-M4 综合压测 Demo 与一期手册收口 | 高频中断发帧 + 流水线 + 锁对抗 + 全寄存器自检压测（百万次切换零差错）、`manual.md` / `porting.md` | 待开始 |
@@ -96,10 +96,10 @@
 ## 四、 第一版后续待办概要（Step 3 ~ Step 7，进入对应阶段前再展开细项）
 
 - **Step 3（Cortex-M4 硬件移植与独立 `.S` 汇编）**：
-  - [ ] 实现 64B 初始伪栈帧 `mr_port_stack_init`（高 32B：`xPSR=0x01000000`、`PC=entry`、`LR=exit_trampoline`、`R0=arg`；低 32B：`R4~R11`）
-  - [ ] 实现 `static inline` 硬临界区 `BASEPRI` 屏蔽（按 `MR_CFG_BASEPRI_MASK` 左移高 4 位 + `ISB` 屏障）与 `IPSR` 上下文检测；线程态 `PENDSVSET` 触发配 `DSB + ISB`
-  - [ ] 启动前强制写 `SCB->SHPR3` 将 `PendSV` / `SysTick` 设为 `0xFF` 最低优；在独立 `mr_port_asm.S` 实现 `SVC_Handler`（重置 `MSP` 回收 `main` 栈、`CONTROL=0x02` 切 `PSP` 并强清 `FPCA=0` + `ISB`、显式加载 `first_tcb->exc_return` 返回）
-  - [ ] 在 `mr_port_asm.S` 实现 `PendSV_Handler`（入口锁 `BASEPRI` 原子事务、`DYING` 自删跳过压栈并在切离 `PSP` 后清 `magic`、栈底哨兵校验、预埋 `#if MR_CFG_ENABLE_FPU` 的 6 条 `S16~S31` 惰性接力指令槽位）
+  - [x] 实现 64B 初始伪栈帧 `mr_port_stack_init`（高 32B：`xPSR=0x01000000`、`PC=entry`、`LR=exit_trampoline`、`R0=arg`；低 32B：`R4~R11`）
+  - [x] 实现硬临界区 `BASEPRI` 屏蔽（`basepri_max` + `MR_CFG_BASEPRI_MASK` + `isb`）与 `IPSR` 上下文检测；线程态 `PENDSVSET` 触发配 `dsb + isb`
+  - [x] 启动前强制写 `SHPR2/SHPR3` 将 `SVCall=0`、`PendSV`/`SysTick` 设为 `0xFF` 最低优；在独立 `mr_port_asm.S` 实现 `SVC_Handler`（`VTOR` 复位 `MSP`、`CONTROL=0x02` 切 `PSP` 并清 `FPCA=0` + `isb`、显式加载 `first_tcb->exc_return` 返回）
+  - [x] 在 `mr_port_asm.S` 实现 `PendSV_Handler`（入口锁 `BASEPRI` 原子事务、`DYING` 自删跳过压栈并在切离 `PSP` 后由 `mr_sched_switch_context` 清 `magic`、预埋并验证 `#if MR_CFG_ENABLE_FPU` 的 6 条 `S16~S31` 惰性接力指令槽位）
 - **Step 4（`SysTick` 时基与延时闭环）**：
   - [ ] 公开 `mr_tick_isr(void)`（解耦 `SysTick_Handler` 方便与 `HAL_IncTick` 共存，未 `RUNNING` 前安全早退）及 `MR_MS_TO_TICKS_AT_LEAST(ms)` 保底换算宏
   - [ ] 实现表头 `O(1)` 到期唤醒、时间片递减轮转与 `mr_task_delay()`（拦截 `sched_lock > 0` 返 `MR_ERR_STATE`）

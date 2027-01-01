@@ -24,9 +24,10 @@ set(MR_CORE_SOURCES
 
 if(MR_PORT STREQUAL "cortex_m4")
     enable_language(ASM)
-    # Step 2 uses a minimal compile stub; Step 3 replaces it with real BASEPRI + .S asm
+    # Step 3: Cortex-M4 BASEPRI / SCB / stack-init C foundation + SVC/PendSV asm.
     list(APPEND MR_CORE_SOURCES
-        port/cortex_m4/mr_port_cm4_stub.c
+        port/cortex_m4/mr_port_cm4.c
+        port/cortex_m4/mr_port_asm.S
     )
     set(MR_PORT_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/port")
 elseif(MR_PORT STREQUAL "host_test")

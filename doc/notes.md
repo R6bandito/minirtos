@@ -567,3 +567,356 @@ if (task->eff_prio < cur->eff_prio) {
 5. **`mr_debug_verify_invariants()`（`I1 ~ I5`）**：在 `CMakeLists.txt` 中建立独立 `minirtos_audit` 静态库（`-DMR_CFG_CHECK_LEVEL=2`），保持默认生产库为 `Level 1`；故障注入单测已证实可精确抓获 **I1（位图失步）、I3（双 `RUNNING`）、I4（悬空 `wait_obj`）、I5（金丝雀损坏）**。
 
 > **Step 2 里程碑验收**：CTest **6/6 全部通过**（`test_s1_layout_list` 203、`test_s2a_core_locks` 72、`test_s2b_sched_idle` 75、`test_s2c_task_init_del` 89、`test_s2c_task_exit` 70、`test_s2c_lifecycle_full` 76，累计 **585 项断言 0 失败**），Cortex-M4 交叉编译零警告。下一步进入 **Step 3：Cortex-M4 硬件移植层与独立 `.S` 汇编上下文切换**。
+
+---
+
+## 第八篇｜Step 3-A 实录：编译期断言契约、64B 伪栈帧与 GCC 扩展内联汇编精解
+
+对应源码：[mr_port_cm4.c](../port/cortex_m4/mr_port_cm4.c)、[mr_config.h](../include/mr_config.h)、[CMakeLists.txt](../CMakeLists.txt)
+
+![Step 3-A 原理图：C99 编译期断言契约、64B 伪栈帧与 GCC 扩展内联汇编](images/s3a_static_assert_and_inline_asm.png)
+
+---
+
+### 1. `MR_STATIC_ASSERT`：零开销的 C99 编译期护身符
+
+定义在 [mr_config.h](../include/mr_config.h#L85-L86)：
+
+```c
+#define MR_STATIC_ASSERT(cond, name) \
+    typedef char mr_static_assert_##name[(cond) ? 1 : -1]
+```
+
+- **底层原理**：C99 没有 C11 的 `_Static_assert` 关键字，因此借用“**数组长度不能为负数**”的编译器铁律：
+  - `cond` 为真 → 展开为 `typedef char mr_static_assert_xxx[1];`（仅定义类型别名，**占 0B RAM、0B Flash、0 运行时间**）；
+  - `cond` 为假 → 展开为 `[-1]` 数组 → **编译期当场报错罢工**，报错名自带 `name`，一眼定位哪条契约破了。
+- **对比运行期 `assert()`**：普通断言要等芯片跑起来、走到那一行才发现；`MR_STATIC_ASSERT` 在敲下编译命令的那一秒就拦截隐患。
+
+#### 三组静态断言分别在守什么
+
+| 分组 | 断言内容 | 防止的灾难 |
+|---|---|---|
+| **1. 平台与尺寸基线** | `sizeof(void *) == 4u`、`sizeof(mr_irq_state_t) == 4u`、`sizeof(mr_task_t) == 92u` | 误拿 64 位编译器交叉编译、破坏 `BASEPRI` 寄存宽、误改肿 TCB 零空洞预算 |
+| **2. C ↔ ASM 硬偏移契约** | `sp @ 0`、`exc_return @ 4`、`state @ 24`、`MR_TASK_STATE_DYING == 4u` | 汇编 `.S` 看不懂字段名，只能硬写 `#0`/`#4`/`#24`；改结构体顺序或枚举值时当场拦住，避免运行期玄学 HardFault |
+| **3. `BASEPRI` 配置防呆** | `PRIO_BITS ∈ [1..8]`、`0 < MAX_SYSCALL_IRQ_PRIO < (1 << bits)`、`0 < BASEPRI_MASK <= 0xFF` | Cortex-M4 硬件语义里 **写 `0` = 不屏蔽任何中断**；防误配 `0` 或越界移位截断成 `0` 导致临界区彻底失效 |
+
+> **排疑：为什么编辑器里 `MR_STATIC_ASSERT` 底下有红波浪线？**
+> 不是代码错了！VS Code 的代码提示插件默认按 PC **64 位环境**解析 `mr_port_cm4.c`，算出 `sizeof(void *) == 8`、`mr_task_t` 也大于 `92`，所以误以为断言失败；实际使用 `arm-none-eabi-gcc`（32 位 Cortex-M4）交叉编译为 **0 警告 0 错误**。后续配置编辑器读取 `build/cm4` 的工具链即可消除红线。
+
+---
+
+### 2. 64B 初始伪栈帧（`mr_port_stack_init()`）
+
+在 Cortex-M4 上，“启动一个新任务”本质上是**伪造一份“好像刚被中断打断”的现场栈帧**，然后执行 `BX EXC_RETURN`（`0xFFFFFFFD`）骗 CPU 自动弹栈进入任务入口：
+
+- **高 32B（硬件异常帧，由 CPU 在异常返回时自动弹栈）**：
+  - `xPSR = 0x01000000`（Thumb 状态位 `EPSR.T = 1`，忘了置 1 会直接 UsageFault）；
+  - `PC = ((uint32_t)(uintptr_t)entry) & 0xFFFFFFFEu`（按 ARMv7-M 规范清掉第 0 位，Thumb 位由 `xPSR.T` 决定）；
+  - `LR = mr_task_exit_trampoline`（任务函数意外 `return` 时安全跌入自删流程）；
+  - `R12 = 0x12121212`、`R3~R1 = 0x03030303~0x01010101`（规律魔数，看内存 dump 一眼识别）、`R0 = arg`（任务首参）。
+- **低 32B（软件保存帧，由 `SVC_Handler` / `PendSV_Handler` 的 `ldmia` 弹出）**：
+  - `R11~R4` 依次填入 `0x11111111` ~ `0x04040404`。
+- 返回的低地址栈顶 `sp` 依然保持 **8 字节 AAPCS 对齐**。
+
+---
+
+### 3. GCC 扩展内联汇编（Extended Inline Assembly）精解
+
+以 [mr_port_cm4.c](../port/cortex_m4/mr_port_cm4.c) 里的 `mr_port_irq_save()` 为例：
+
+```c
+__asm__ __volatile__(
+    "mrs %0, basepri     \n\t"
+    "msr basepri_max, %1 \n\t"
+    "isb                 \n\t"
+    : "=&r" (prev)
+    : "r" (mask)
+    : "memory"
+);
+```
+
+#### 四段式语法合同（3 个冒号隔开）
+
+1. **`__asm__ __volatile__`**：双下划线写法在严格 `-std=c99 -Wpedantic -Werror` 下合法通过；`__volatile__` 禁止编译器当无用代码删掉或随意挪动位置。
+2. **第 1 段（汇编指令模板）**：
+   - 必须写 `\n\t`：C 语言会把相邻字符串拼成一行传给汇编器，缺 `\n` 会直接语法报错；`\t` 让中间 `.s` 文件排版对齐。
+   - `mrs %0, basepri`：读取当前屏蔽阈值存进 `%0`（`prev`）。
+   - `msr basepri_max, %1`：写入新阈值 `0x50`（**用 `basepri_max` 而不是普通 `basepri`**，硬件自动保证“只严不松”，防止嵌套时误把外层更严的屏蔽冲淡）。
+   - `isb`：指令同步屏障，冲刷流水线，保证下一条进入临界区的 C 语句执行时屏蔽已经真正生效。
+3. **第 2 段（输出操作数）`: "=&r" (prev)`**：
+   - `=`：只写，覆盖 `prev` 旧值；
+   - `r`：由 GCC 任选一个通用寄存器；
+   - **`&`（Early-clobber，最关键细节！）**：声明 `%0` 会在读完所有输入 `%1` **之前**就被改写。**若漏掉 `&`**，GCC 可能把 `prev` 和 `mask` 分到同一个寄存器，第一句 `mrs` 就会把准备写入的 `0x50` 覆盖成 `0`，临界区当场报废！
+4. **第 3 段（输入操作数）`: "r" (mask)`**：只读，将 C 变量 `mask`（`0x50`）提前装入寄存器绑给 `%1`。
+5. **第 4 段（破坏列表 Clobber）`: "memory"`**：**编译器内存屏障**——禁止 `-O2` 优化时把临界区内部的共享变量读写指令重排到关中断外面。
+
+#### `%0` / `%1` 的编号顺序怎么定？
+
+- **死规矩**：把**输出区**和**输入区**按出现先后顺序排成一条队，从 `0` 开始一条龙编号——先数输出（`prev` → `%0`），再紧接输入（`mask` → `%1`）。
+- **命名写法（防数错技巧）**：GCC 也支持给操作数起名字，生成机器码完全一致，但多操作数时可读性更高：
+
+```c
+__asm__ __volatile__(
+    "mrs %[prev], basepri     \n\t"
+    "msr basepri_max, %[mask] \n\t"
+    "isb                      \n\t"
+    : [prev] "=&r" (prev)
+    : [mask] "r" (mask)
+    : "memory"
+);
+```
+
+---
+
+### 4. 反汇编验证：为什么 `movs r3, #80` 排在 `mrs` 前面？
+
+执行 `arm-none-eabi-objdump -d` 看到 `mr_port_irq_save()` 的真实机器指令呈现清晰的**三段式**：
+
+```asm
+; 【1. GCC 准备阶段】执行内联汇编前，先把输入 %1 (mask = 0x50) 备进 r2
+movs r3, #80          ; uint32_t mask = MR_CFG_BASEPRI_MASK (0x50)
+str  r3, [r7, #4]
+ldr  r2, [r7, #4]     ; %1 -> r2
+
+; 【2. 内联汇编本体】原封不动落地，第一句确实就是 mrs！
+mrs  r3, BASEPRI      ; %0 -> r3（因 & 约束，与 r2 错开未撞车！）
+msr  BASEPRI_MAX, r2  ; 写入新屏蔽阈值
+isb  sy               ; 指令同步屏障
+
+; 【3. GCC 收尾阶段】把输出 %0 (r3) 存回 C 变量 prev，再经 r0 返回
+str  r3, [r7, #0]
+```
+
+- **原因**：在执行 `msr basepri_max, %1` 之前，`%1` 寄存器里必须先有 `0x50`，所以 GCC 把输入加载生成在汇编块之前，把输出写回生成在汇编块之后。
+- **`-O0` vs `-O2`**：上面 `str`/`ldr` 来回倒腾只是因为当前默认构建未开优化（`-O0`）；开启 `-O2` 后，GCC 会直接缩成 4 条零栈指令：`movs r1, #0x50` → `mrs r0, BASEPRI` → `msr BASEPRI_MAX, r1` → `isb sy`。
+
+---
+
+### 5. 一句话边界：什么时候用内联汇编，什么时候必须用独立 `.S`？
+
+- **内联汇编**（如 [mr_port_cm4.c](../port/cortex_m4/mr_port_cm4.c)）：适合 1~5 条短小操作（读写 `BASEPRI`/`IPSR`、屏障、`svc 0`），直接衔接 C 变量并支持未来 `-O2` 零开销内联。
+- **独立 `.S` 文件**（下一步 Step 3-B / 3-C 的 `SVC_Handler` 与 `PendSV_Handler`）：适合**完整异常入口**——必须 100% 自己掌控栈指针和 `R4~R11`，绝不允许 C 编译器在函数头偷偷插入 `push {r7}` 破坏栈帧。
+
+---
+
+### 6. 深挖 `: "memory"`：为什么 `-O2` 会把临界区读写挪到关中断外面？
+
+![Step 3-A 补充图：编译器内存屏障 : "memory" 与 Cortex-M4 汇编速查卡](images/s3a_mem_barrier_and_asm_cheatsheet.png)
+
+假设写了这样一段保护共享变量 `g_count` 的临界区代码：
+
+```c
+mr_irq_state_t s = mr_port_irq_save();   /* 关中断 */
+g_count++;                               /* 本该受保护的读写 */
+mr_port_irq_restore(s);                  /* 开中断 */
+```
+
+- **漏写 `: "memory"` 时**：在 GCC 眼里，那 3 条汇编只读写了 `prev` 与 `mask`，和 `g_count` 毫无关系。在 `-O2` 优化下，GCC 为了流水线效率，可能把 `g_count++` **挪到关中断之前**（或把新值缓存进寄存器、拖到开中断后才写回内存），导致临界区形同虚设、中断打断后数据直接撕裂。
+- **加上 `: "memory"` 后**：相当于给编译器立了一块铁牌——“**这段汇编可能偷偷读写了任意内存**”。GCC 绝不敢跨越它重排任何内存访问，也绝不敢复用过期寄存器副本，`g_count++` 被牢牢夹在关中断与开中断正中间。
+- **分清两道屏障**：
+  - `: "memory"` = **编译器屏障**（管住 **GCC 优化器** 不乱重排代码）；
+  - `dsb` / `isb` = **CPU 硬件屏障**（管住 **芯片流水线与写缓冲** 不乱序）。
+
+---
+
+### 7. ARM Cortex-M4（Thumb-2）RTOS 汇编核心语法速查
+
+读懂 `mr_port_asm.S`（`SVC_Handler` 与 `PendSV_Handler`）只需掌握下面十几条：
+
+#### 1) 寄存器家族（4 组）
+- **`r0 ~ r3`**：函数第 1~4 个参数、`r0` 放返回值（子函数调用允许改写，硬件异常自动保存）；
+- **`r4 ~ r11`**：通用干活寄存器（AAPCS 规定函数用完必须原样还回，**这就是 `PendSV` 要手动保存/恢复它们的根本原因**）；
+- **`SP`（`r13`，分 `MSP` 主栈 / `PSP` 任务栈）、`LR`（`r14`，返回地址 / `EXC_RETURN`）、`PC`（`r15`）**；
+- **特殊寄存器**：`BASEPRI`、`CONTROL`、`IPSR`、`xPSR`（不能直接加减，只能靠 `mrs` / `msr` 搬运）。
+
+#### 2) 核心指令对照表
+
+| 指令 | 等价 C 含义 / 实战用途 |
+|---|---|
+| `mov r0, r1` | `r0 = r1;`（普通寄存器复制） |
+| `ldr r0, =g_mr_curr_tcb` | `r0 = (uint32_t)&g_mr_curr_tcb;`（带 `=` 表示取符号地址） |
+| `mrs r0, psp` / `msr psp, r0` | 特殊寄存器 ↔ 普通寄存器专用搬运 |
+| `ldr r1, [r0, #4]` | `r1 = *(uint32_t *)(r0 + 4);`（取 `tcb->exc_return`） |
+| `ldrb r2, [r0, #24]` | `r2 = *(uint8_t *)(r0 + 24);`（`b` = byte，取 1B `tcb->state`） |
+| `str r1, [r0, #0]` | `*(uint32_t *)(r0 + 0) = r1;`（**唯一例外口诀：`ldr` 右→左，`str` 左→右**） |
+| **`stmdb r0!, {r4-r11}`** | 压栈：先减地址再存（DB = Decrement Before）；`!` 顺手更新 `r0 -= 32` |
+| **`ldmia r0!, {r4-r11}`** | 弹栈：先读数据再加地址（IA = Increment After）；`!` 顺手更新 `r0 += 32` |
+| `cmp r2, #4` + `beq label` | `if (r2 == 4) goto label;`（`bne` 为不等就跳） |
+| `bl mr_sched_switch_context` | 调用 C 函数，硬件自动把返回地址塞进 `LR`（**会覆盖原 `LR`！**） |
+| `bx r2` | 跳到 `r2`；若为 `0xFFFFFFFD`，触发硬件异常返回并自动弹高 32B 栈帧 |
+| `dsb` / `isb` | 等待内存读写落盘屏障 / 清空流水线重新取指屏障 |
+| `cpsid i` / `cpsie i` | 关 / 开 `PRIMASK` 全局可屏蔽中断 |
+
+#### 3) 4 个必背伪指令（给汇编器看）
+- `.syntax unified`：启用现代统一的 ARM / Thumb-2 汇编语法；
+- `.thumb_func`：**漏写必 HardFault！** 告诉链接器把函数地址第 0 位置 `1`；
+- `.global PendSV_Handler`：导出全局符号，让启动文件中断向量表能找到它；
+- `.align 2`：按 `2^2 = 4` 字节对齐。
+
+---
+
+### 8. `mr_port_stack_init()` 深度答疑：执行栈、调用频次与三角配合
+
+![Step 3-A 答疑图：mr_port_stack_init 生命周期配合与 ISR 禁建任务铁律](images/s3a_stack_init_lifecycle_and_isr.png)
+
+#### 1) 一句话纠偏：只执行一次的是 `SVC_Handler`，不是 `mr_port_stack_init()`！
+- **`SVC_Handler`**：全系统生命周期**仅执行 1 次**（仅在 `mr_kernel_start()` 点火启动第 1 颗任务时走一次，之后再也不用）。
+- **`mr_port_stack_init()`**：**每新建 1 个任务就执行 1 次**（Idle 1 次 + 启动前初始任务各 1 次 + 运行期动态 `mr_task_init()` 各 1 次；任务删后复用内存重建也要再调 1 次）。
+
+#### 2) 执行上下文是 `MSP` 还是 `PSP`？（严格区分“谁在跑”和“往哪写”）
+
+| 函数 / 异常 | 执行上下文栈 | 目标写入栈 | 调用频次 |
+|---|---|---|---|
+| `mr_port_stack_init`（启动前） | Thread + **`MSP`** | 新任务私有栈 | 每建 1 个 = 1 次 |
+| `mr_port_stack_init`（运行期） | Thread + **调用者 `PSP`** | 新任务私有栈 | 每建 1 个 = 1 次 |
+| `SVC_Handler` | Handler + `MSP` | 切至首任务 `PSP` | **全系统仅 1 次** |
+| `PendSV_Handler` | Handler + `MSP` | 旧 `PSP` → 新 `PSP` | 每次切换各 1 次 |
+
+*(因 `mr_task_init()` 入口拦截 ISR 调用，`mr_port_stack_init()` 绝不会在中断 Handler 态执行。)*
+
+#### 3) 伪栈帧如何配合 `SVC` 与 `PendSV` 完成“首次起飞”？
+- 第 1 颗任务首次上台：由 `SVC_Handler` 弹它低 32B `R4~R11`、切 `PSP`、`BX 0xFFFFFFFD` 让 CPU 硬件自动弹高 32B 跳进 `entry(arg)`；
+- 第 2、3、N 颗任务（含运行期新建任务）首次上台：等 **`PendSV_Handler`** 第一次选中它时，同样弹出它当初捏好的 64B 伪栈帧并 `BX 0xFFFFFFFD`；
+- 伪栈帧就此“**一次性消费完毕**”——从任务跑过第一条指令起，后续每次被抢占压/弹的都是**真实运行时寄存器断点**。
+
+---
+
+### 9. 为什么 ISR 里面严禁调用 `mr_task_init()` 创建任务？
+
+1. **不够快、耗时不确定（违背 ISR 快进快出铁律）**：`mr_task_init()` 不仅要校验对齐/容量、写金丝雀、造 64B 伪栈帧，还要调用 **`task_is_live()` 遍历 `g_mr_all_tasks` 花名册（`O(N)` 线性扫描）**；任务越多，进一次中断拖慢响应越久。
+2. **职责错位（Top/Bottom-Half 模型）**：应提前建好高优工作任务等在信号量/消息队列上；ISR 只需 `O(1)` 调用 `give_from_isr` / `send_from_isr` 敲门唤醒即可撤退，避免高频中断下借用内存失控或重入覆盖。
+3. **显式 API 拆分契约**：`minirtos` 规定仅带 `*_from_isr()` 后缀的极少数 `O(1)` 接口允许进入 ISR；`mr_task_init` / `mr_task_delete` 等控制面重操作统一在入口同步返回 `MR_ERR_ISR_CTX` 硬拦截。
+
+---
+
+### 10. Step 3-A 收官：栈帧方向核验、点火启动、`yield` 冲刷与 Fatal Halt
+
+![Step 3-A 收官图：栈帧方向验证、点火启动、yield 冲刷与 Fatal Halt](images/s3a_cm4_boot_yield_halt.png)
+
+#### 1) 为什么栈帧布局“和网上常见的不一样”？（对照 ARMv7-M B1.5.6 核验）
+咱们 [mr_port_cm4.c](../port/cortex_m4/mr_port_cm4.c) 里的布局就是 **Cortex-M4 硬件铁打的真实内存布局**（`PSP+0x00 = R4` … `PSP+0x1C = R11`、`PSP+0x20 = R0` … `PSP+0x3C = xPSR`）。常见差异来自 3 点：
+1. **画图方向上下翻面（最常见）**：咱们按“**高地址在上、低地址在下**”（和 `*(--sp)` 压栈顺序一致）；很多教材/博客按“低地址在上、高地址在下”画，整张表上下翻转，但每个地址上的寄存器分毫不差。
+2. **与 FreeRTOS `ARM_CM4F`（开 FPU）的差异**：FreeRTOS CM4F 在栈里额外存了 1 个 `EXC_RETURN` 槽位（17 字 = 68B）；`minirtos` 一期锁 soft-float（16 字 = 64B），并把 `exc_return` 统一放进 **TCB 偏移 `4`** 处，不占用每个任务的栈空间。
+3. **两条硬件铁律唯一锁定布局**：异常压栈 `xPSR` 在高地址、`R0` 在低地址；`stmdb/ldmia {r4-r11}` 强制大号 `R11` 在高地址、小号 `R4` 在低地址。从初始 `PSP`（`R4`）执行 `ldmia r0!, {r4-r11}` 后，`r0` 自动 `+32` 刚好严丝合缝指到 `R0`。
+
+#### 2) `mr_port_start_first_task()`：五步点火发射（一去不返）
+1. **`SHPR2[31:24] = 0x00`**：把 `SVCall`（`PRI_11`）钉死最高优先级 `0`，确保即便 `mr_kernel_start()` 正持有 `BASEPRI = 0x50`，`svc 0` 也能稳稳压过阈值响起来（防 Bootloader/HAL 改低）。
+2. **`SHPR3[31:16] = 0xFFFF`**：把 `PendSV`（`PRI_14`）与 `SysTick`（`PRI_15`）双双钉死最低优先级 `0xFF`（写全 `1` 通吃 3/4/8 位优先级实现，硬件自动忽略低位），绝不打断任何外设 ISR。
+3. **`cpsie i` + `cpsie f`**：清零 `PRIMASK`/`FAULTMASK`——若遗留 `PRIMASK == 1` 时执行 `svc 0`，硬件会强制升级成 **`HardFault`**！（此时 RTOS 中断仍被 `BASEPRI = 0x50` 挡住。）
+4. **`dsb` + `isb`**：确保优先级配置真落盘进 NVIC，并清空流水线使新状态在下一条指令前彻底生效。
+5. **`svc 0`**：进入 Handler Mode（`MSP`）跳入 **`SVC_Handler`**（下一步 Step 3-B），复位 `MSP`、切 `PSP`、清 `BASEPRI = 0`、`BX 0xFFFFFFFD` 进第 1 颗任务，永不再返回。*(源码保留函数末尾返回路径仅用于 PC 端 `host_test` 仿真驱动。)*
+
+#### 3) `mr_port_yield()`：为什么仅在任务态冲刷 `dsb + isb`？
+- **线程态（必须加 `dsb + isb`，ARM AN321 建议）**：写 `*SCB->ICSR = PENDSVSET` 只是扔进写缓冲，CPU 会继续往下偷跑好几条指令；`dsb` 强迫等写入落盘 NVIC、`isb` 清空流水线立刻重查挂起——未关 `BASEPRI` 时**当场切栈绝不拖拍**，关中断内也保证信号稳稳锁存待 `restore(0)` 瞬间零延迟起跳。
+- **中断态（刻意不加）**：`PendSV` 优先级最低（`0xFF`），在 ISR 内加十遍屏障也绝不可能抢占当前中断；ISR 结尾 `BX EXC_RETURN` 本身就是架构级同步点，自动走 **Tail-Chaining（尾链）** 无缝切换。
+
+#### 4) `mr_port_halt()`：Fatal Error 终极急停防线
+- **用 `cpsid i`（关 `PRIMASK`）而非 `BASEPRI`**：致命故障（栈溢出/持锁自删/不变式损坏）必须连不归 RTOS 管的更高优先级外设中断（PWM/电机/DMA）一并停死（仅 NMI / HardFault 除外）。
+- **`dsb + isb + for (;;) { nop; }`**：开发期接 ST-Link / J-Link 可当场冻住调用栈与肇事 TCB；量产期不再喂狗，静等独立硬件看门狗（IWDG/WWDG）超时复位重启。
+
+---
+
+## 第九篇｜Step 3-B 实录：`mr_port_asm.S` 逐指令慢动作全解析（RTOS 心脏瓣膜）
+
+对应源码：[mr_port_asm.S](../port/cortex_m4/mr_port_asm.S)、[mr_port_cm4.c](../port/cortex_m4/mr_port_cm4.c)、[CMakeLists.txt](../CMakeLists.txt)
+
+![Step 3-B 图解（上）：SVC_Handler 五步点火启动全景慢动作](images/s3b_svc_handler_flow.png)
+
+> **本篇定位**：`mr_port_asm.S` 只有 **148 B**（`SVC_Handler` 54B + `PendSV_Handler` 76B + 常量池），却掌管着整个 RTOS 的“**点火起飞**”与“**亿万次原子切换**”。以下逐指令、逐寄存器慢动作拆解，确保随时能徒手画出来。
+
+---
+
+### 1. 文件头部：给汇编器搭舞台的关键伪指令
+
+```asm
+.syntax unified
+.cpu cortex-m4
+.thumb
+
+#include "mr_config.h"
+
+.equ MR_TCB_OFF_SP,          0
+.equ MR_TCB_OFF_EXC_RETURN,  4
+.equ MR_TCB_OFF_STATE,       24
+.equ MR_TASK_STATE_DYING,    4
+.equ MR_SCB_VTOR,            0xE000ED08
+.equ MR_CONTROL_THREAD_PSP,  0x02
+
+.extern g_mr_curr_tcb
+.extern g_mr_cm4_basepri_mask
+.extern mr_sched_switch_context
+```
+
+| 伪指令 | 作用 | 踩坑提醒 |
+|---|---|---|
+| `.syntax unified` | 启用现代统一 Thumb-2 汇编语法 | 缺了它，`it eq`、`ldmia.w` 等双字指令会报错 |
+| `.equ NAME, VAL` | 定义纯数字常量（占 **0B** 内存） | 与 `mr_port_cm4.c` 中 `MR_STATIC_ASSERT` 严格双向锁死 |
+| `g_mr_cm4_basepri_mask` | 由 `mr_port_cm4.c` 导出的 **4B `.rodata` 常量** | 因 `mr_config.h` 宏含 `(uint32_t)` 与 `u` 后缀不能直接给 GAS 用；改用导出常量确保 `-DMR_CFG_*` 覆盖后 C 与汇编始终**同源零漂移** |
+| `.section .text.XXX, "ax", %progbits` | `"ax"` = allocatable（进 Flash）+ executable（可执行） | 每个 Handler 独立成节，配合 `-ffunction-sections` 支持链接器裁剪 |
+| `.global` | 导出为全局**强符号** | 链接时自动覆盖启动文件 `startup_*.s` 里的 `.weak` 默认桩 |
+| **`.thumb_func`** | **命根子！** 自动把函数地址第 0 位置 `1` | **漏写必进 HardFault！** |
+| `.align 2` / `.size` | `2² = 4B` 对齐 / 标注函数字节大小 | 方便 `nm` / `.map` 文件体积统计 |
+
+---
+
+### 2. `SVC_Handler` 五步慢动作（全系统只执行 1 次！）
+
+> **进入第 1 行时的硬件状态**：CPU 位于 **Handler Mode（`MSP`）**，`BASEPRI = 0x50`（由 `mr_kernel_start()` 持有），`g_mr_curr_tcb` 已指向优先级最高的第 1 颗任务（`first_tcb`）。
+
+| 步骤 | 指令 | 逐拍发生什么 |
+|---|---|---|
+| **1. 复位 `MSP`** | `ldr r0, =0xE000ED08`<br>`ldr r0, [r0]`<br>`ldr r0, [r0]`<br>`msr msp, r0` | **三级套娃解引用**：`VTOR` 寄存器地址 → 向量表基址（如 `0x08000000` 或 Bootloader 重定位后的 `0x08010000` / SRAM）→ 向量表第 0 项（初始主栈顶 `_estack`）→ 写回 `MSP`，**彻底回收 `main()` 启动栈供中断专用** |
+| **2. 设 `CONTROL`** | `movs r0, #0x02`<br>`msr control, r0`<br>`isb` | `0x02 = 0b010`：`nPRIV=0`（特权级）+ `SPSEL=1`（线程态用 `PSP`）+ **`FPCA=0`**（强清浮点活跃标志，防二期开 FPU 首切误压 136B 扩展帧）；`isb` 让配置立刻生效 |
+| **3. 读首任务 TCB** | `ldr r3, =g_mr_curr_tcb`<br>`ldr r3, [r3]`<br>`ldr r0, [r3, #0]`<br>`ldr lr, [r3, #4]` | **二级解引用**：先拿指针变量地址 `&g_mr_curr_tcb`，再解引用拿 `first_tcb` 首址；`r0 = first_tcb->sp`（指着 `R4`）、`lr = first_tcb->exc_return`（`0xFFFFFFFD`） |
+| **4. 弹软件帧** | `ldmia r0!, {r4-r11}` | 从低地址 `R4` 往高地址弹出 8 个寄存器，**`r0` 自动 `+32` 严丝合缝指到硬件帧底部 `R0` 槽位** |
+| **5. 切栈起飞** | `msr psp, r0` + `isb`<br>`movs r0, #0`<br>`msr basepri, r0` + `isb`<br>`bx lr` | 把 `R0` 槽地址交给 `PSP` → 解开 `BASEPRI = 0` → 执行 **`bx lr`（`lr = 0xFFFFFFFD`）**：CPU 识别出 `EXC_RETURN` 魔数，**1 条指令同时完成切回 Thread Mode + 切到 `PSP` + 自动弹高 32B（`R0~R3, R12, LR, PC, xPSR`）+ 着陆第 1 颗任务 `entry(arg)`！** |
+
+---
+
+### 3. `PendSV_Handler` 八步原子切换（全系统跑几亿次！）
+
+![Step 3-B 图解（下）：PendSV_Handler 原子双向切换与三大灵魂拷问](images/s3b_pendsv_atomic_switch.png)
+
+> **进入第 1 行时的硬件状态**：CPU 硬件已默默把**旧任务**的 8 个寄存器（`R0~R3, R12, LR, PC, xPSR`）压进了**旧任务 `PSP`**，并把 `LR` 改写成了当前的 **`EXC_RETURN`**（soft-float 为 `0xFFFFFFFD`，FPU 活跃为 `0xFFFFFFED`）。
+
+| 步骤 | 指令 | 核心要点 |
+|---|---|---|
+| **1. 入口锁事务** | `ldr r2, =g_mr_cm4_basepri_mask`<br>`ldr r2, [r2]`<br>`msr basepri_max, r2`<br>`isb` | 把整段上下文切换包成原子事务，防止半路上高频 RTOS 中断调 `give_from_isr` 篡改 `g_mr_next_tcb` 或 `readyq` |
+| **2. 取 `old_tcb`** | `ldr r3, =g_mr_curr_tcb`<br>`ldr r1, [r3]` | 拿到即将切出的旧任务指针 `old_tcb` |
+| **3. `DYING` 旁路** | `cbz r1, .L_pendsv_do_switch`<br>`ldrb r2, [r1, #24]`<br>`cmp r2, #4`<br>`beq .L_pendsv_do_switch` | 防御 `NULL`；若旧任务正处于 **`MR_TASK_STATE_DYING`（`4`）**，**直接跳过压栈**——自删任务不再往即将归还用户的旧栈写入哪怕 1 字节！ |
+| **4. 压旧现场** | `mrs r0, psp`<br>`[FPU=1: tst/it/vstmdbeq]`<br>`stmdb r0!, {r4-r11}`<br>`str r0, [r1, #0]`<br>`str lr, [r1, #4]` | 取旧 `PSP`（正指着硬件帧 `R0`）→ 可选压 `S16~S31` → 压 `R4~R11`（`r0 -= 32`）→ 保存 `old->sp` 与 `old->exc_return`（**必须在 `bl` 之前存 `lr`！**） |
+| **5. C 交接大脑** | `bl mr_sched_switch_context` | 在 **Handler Mode + 8B 对齐的 `MSP`** 上运行（100% 符合 AAPCS）：校验栈底金丝雀、把 `DYING` 清 `magic=0` 置 `TERMINATED`、把被抢占 `RUNNING` 退回 `READY`（保留 `slice_rem`）、完成 `g_mr_curr_tcb = g_mr_next_tcb` |
+| **6. 重载新 TCB** | `ldr r3, =g_mr_curr_tcb`<br>`ldr r1, [r3]`<br>`ldr r0, [r1, #0]`<br>`ldr lr, [r1, #4]` | 重新读取 `g_mr_curr_tcb`（此时已指向新任务！）、`new->sp` 与 `new->exc_return` |
+| **7. 弹新现场** | `ldmia r0!, {r4-r11}`<br>`[FPU=1: tst/it/vldmiaeq]` | 弹新任务 `R4~R11`（`r0 += 32` 落到新硬件帧 `R0` 槽）→ 可选按新 `EXC_RETURN` bit4 弹 `S16~S31` |
+| **8. 切栈解锁** | `msr psp, r0` + `isb`<br>`movs r0, #0`<br>`msr basepri, r0` + `isb`<br>`bx lr` | 把 `PSP` 正式切到新任务栈 → 释放 `BASEPRI = 0` → `bx lr` 触发硬件从**新 `PSP`** 自动弹高 32B，无缝回到新任务断点（首次上台则直奔 `entry(arg)`） |
+
+---
+
+### 4. 三个最容易让人拍案叫绝的“灵魂拷问”
+
+1. **为什么 `PendSV_Handler` 退出可以直接把 `BASEPRI` 写 `0`，不怕破坏外层关中断嵌套？**
+   - 因为 `PendSV` 被钉死在**最低逻辑优先级 `0xFF`**——只要外层 `BASEPRI` 非零，`PendSV` 硬件上压根不可能进来！所以能踏进 `PendSV_Handler` 的那一刻，`BASEPRI` **100% 必然是 `0`**，退出写 `0` 刚好精确还原。
+
+2. **预埋的 6 条 FPU 惰性接力指令是怎么做到“不用 FPU 的任务零开销”的？**
+   ```asm
+   tst      lr, #0x10          ; 测试 EXC_RETURN 第 4 位
+   it       eq                 ; bit 4 == 0（该任务真用过 FPU，为 200B 扩展帧）
+   vstmdbeq r0!, {s16-s31}     ; 才执行压/弹 S16~S31！（恢复时用 vldmiaeq）
+   ```
+   - 没碰过 FPU 的任务：`EXC_RETURN = 0xFFFFFFFD`（bit 4 = `1`），条件不成立，**1 条浮点寄存器搬运都不做**；
+   - 用过 FPU 的任务：`EXC_RETURN = 0xFFFFFFED`（bit 4 = `0`），硬件已压 `S0~S15/FPSCR`，软件顺势接力压/弹 `S16~S31`。
+   - **已干跑验证**：使用 `-mfloat-abi=hard -mfpu=fpv4-sp-d16 -DMR_CFG_ENABLE_FPU=1` 汇编成功吐出 `tst.w lr, #16` + `it eq` + `vstmdbeq` / `vldmiaeq` 6 条指令。
+
+3. **为什么 `bl mr_sched_switch_context` 返回后，必须重新 `ldr r3, =g_mr_curr_tcb` 且重载 `lr`？**
+   - **ARM AAPCS 调用约定铁律**：`r0~r3`、`r12`、`lr` 属于“调用者保存”寄存器——被调用的 C 函数有权随意改写它们（且 `bl` 本身就会覆盖 `lr`！）。因此第 4 步必须在 `bl` 前把旧 `lr` 存进 TCB，第 6 步必须重新加载 `r3` 与新 `lr`。
+
+---
+
+### 5. Step 3 实测验证账本
+
+- **双目标构建**：`.\build.ps1 -Target all` 退出码 `0`（Host CTest **6/6 · 585 项断言全绿**，Cortex-M4 ARMGCC **0 警告**）。
+- **体积（`arm-none-eabi-size`）**：
+  - `mr_port_asm.S.obj`：**`text = 148 B` / `data = 0 B` / `bss = 0 B`**
+  - `mr_port_cm4.c.obj`：**`text = 502 B` / `data = 0 B` / `bss = 0 B`**
+- **符号（`arm-none-eabi-nm`）**：`SVC_Handler` 与 `PendSV_Handler` 均为全局强符号 **`T`**。
+- **下一步**：进入 **Step 4（`SysTick` 时基推进、时间片轮转、`mr_task_delay()` 与 32 位回绕延时闭环）**。
