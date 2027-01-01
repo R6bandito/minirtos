@@ -920,3 +920,72 @@ mr_port_irq_restore(s);                  /* 开中断 */
   - `mr_port_cm4.c.obj`：**`text = 502 B` / `data = 0 B` / `bss = 0 B`**
 - **符号（`arm-none-eabi-nm`）**：`SVC_Handler` 与 `PendSV_Handler` 均为全局强符号 **`T`**。
 - **下一步**：进入 **Step 4（`SysTick` 时基推进、时间片轮转、`mr_task_delay()` 与 32 位回绕延时闭环）**。
+
+---
+
+## 第十篇｜Step 4 实录：解耦时基、防饥饿轮转、Tickless 追平补 tick 与计时器选型
+
+对应源码：[mr_tick.c](../src/mr_tick.c)、[mr_api.h](../include/mr_api.h)、[mr_sched.c](../src/mr_sched.c)、[test_s4_tick_delay.c](../tests/host/test_s4_tick_delay.c)
+
+![Step 4 原理图：解耦时基、防饥饿轮转与 Tickless 追平补 tick 思想](images/s4_tick_and_tickless.png)
+
+---
+
+### 1. 解耦心跳入口：`mr_tick_isr(void)` 不绑定 `SysTick`
+
+- `mr_port_asm.S` 只接管 `SVC_Handler` 与 `PendSV_Handler`，**刻意不占用 `SysTick_Handler`**。
+- 内核只暴露纯 C 心跳入口 **`mr_tick_isr()`**，可自由挂载至：
+  - `SysTick_Handler`（与 STM32 `HAL_IncTick()` 共存，未 `RUNNING` 前安全早退）；
+  - 通用硬件定时器 `TIM6` / `TIM7`；
+  - 低功耗 `LPTIM` / `RTC` 唤醒中断；
+  - PC 端 `host_test` 的 `for` 循环（零成本测试 32 位回绕）。
+- **板级铁律**：调用 `mr_tick_isr()` 的定时器 **NVIC 逻辑优先级必须 ≥ `MR_CFG_MAX_SYSCALL_IRQ_PRIO`（默认 `5`，推荐最低 `0xFF`）**——因此在 **硬临界区（`BASEPRI = 0x50`）内** `tick++` 会被暂时挂起（Pending），而在 **调度器锁（`mr_sched_lock()`）内** `tick++` 与到期唤醒都在照常推进，仅推迟 `PendSV` 切换至最外层解锁。
+
+---
+
+### 2. `mr_tick_isr()` 四个容易踩坑的关键细节
+
+1. **必须用 `while` 持续弹出到期表头**（而非只取 1 个）：同一拍可能同时有多颗任务到期；若某任务正挂在 IPC `waitq` 上带超时等待（`wait_obj != NULL`），需一并摘除 `sched_node`、清 `MR_TF_MQ_URGENT` 并写入 `wait_err = MR_ERR_TIMEOUT`。
+2. **被唤醒任务进就绪表重置满血时间片，但被高优抢占的 `curr` 绝不重置 `slice_rem`！**
+   - 仅当 `curr`（非 `Idle` 且处于 `RUNNING`）**自己的时间片递减归零**时，才复位 `curr->slice_rem = curr->time_slice`；
+   - 若同级链表里至少还有 1 个伙伴任务，才执行 `mr_readyq_rotate()` 并重调度；单任务免掉无意义的 `PendSV` 空切栈。
+3. **先唤醒到期者，再核算 `curr` 时间片**：若同级伙伴恰好在 `curr->slice_rem` 归零的同一拍醒来，它已入链，当拍即刻完成公平轮转。
+4. **`mr_task_delay(0)` 等价 `mr_task_yield()`**：`ticks > MR_TICK_MAX_DELAY (0x7FFFFFFF)` 返 `MR_ERR_INVAL`，`ISR` 返 `MR_ERR_ISR_CTX`，`sched_lock > 0` 或 `Idle` 调阻塞返 `MR_ERR_STATE`。
+
+---
+
+### 3. 隐藏神技：追平补 tick / Tickless Idle（对标 FreeRTOS `vTaskStepTick`）
+
+#### 问题背景：NVIC 单个中断源只有 1 个 `Pending` 位
+若某高优中断或长临界区阻塞了 **2.5ms**，期间 1ms 周期的 `SysTick` 触发了 2 次，硬件 `Pending` 位不会数成 2，退出后 `mr_tick_isr()` 只跑 1 次，确实会丢掉 1 拍。
+
+#### 三招工程解法
+1. **治本（99% 场景铁律）**：绝不允许 ISR 跑 > 1ms（168MHz 下 = 168,000 周期）；重活交给 DMA + 底半部任务，ISR 控制在几十 µs 内；亚毫秒硬周期走独立高优定时器（NVIC `0..4`，绕开 `BASEPRI`）。
+2. **保底（追平补 tick / Tickless Idle）**：
+   - 假设 `g_mr_tick = 100`，`g_mr_tick_list` 排着 `T1(103)`、`T2(105)`、`T3(120)`；
+   - 若停摆/深睡了 `7ms` 醒来读硬件计数器得到 `delta = 7`，只需执行 **`g_mr_tick += 7;`（变为 `107`）**，然后**原样复用** `tick_wake_expired(107)`：
+     - `T1(103 <= 107)` 到期唤醒；
+     - `T2(105 <= 107)` 到期唤醒；
+     - `T3(120 > 107)` 继续安稳睡觉，**精准还剩 `13ms`**！
+   - **为何当初选“绝对时刻链”在这里赢麻了？** 差分链表快进 `delta=7` 必须边减边改写节点值（如 `T3` 改写为 `13`）；绝对时刻链每个任务的起床时刻早已刻死在 TCB，只需改 1 个全局整数 `g_mr_tick += delta`，`tick_wake_expired(now)` **一行逻辑不用改**！
+3. **两条使用边界**：
+   - 单次 `delta <= MR_TICK_MAX_DELAY (0x7FFFFFFF)`（1kHz 下约 24.8 天），严守模 `2^32` 半空间；
+   - Tickless 深睡时停在 `Idle` 无需扣业务时间片；业务态掉拍补偿需扣减 `min(delta, slice_rem)`。
+
+---
+
+### 4. 硬件计时器怎么选？`DWT->CYCCNT` 可以用来做追平补 tick 吗？
+
+| 硬件计数器 | 时钟域与精度 | 适用场景 | 核心限制 |
+|---|---|---|---|
+| **`DWT->CYCCNT`**（32 位核周期计数器） | 内核主频（如 168MHz ≈ 5.95ns/拍） | **清醒期神兵**：精准测量 Flash 擦写、长临界区、函数耗时与短掉拍补偿 | **CPU 进 `STOP` 深睡后主时钟停摆，DWT 直接冻结不走！**（且 168MHz 下约 25.5 秒溢出回绕一次） |
+| **`LPTIM` / `RTC`**（低功耗定时器） | 独立低速域（LSE 32.768kHz / LSI） | **Tickless 深睡主力**：进 `STOP` 后主时钟和 DWT 全停它照常滴答，醒来算出睡了几 ms 喂给 `mr_tick_advance(delta)` | 分辨率较低（约 30.5µs ~ 1ms），但跨深睡极省电 |
+| **`SysTick` / 通用 `TIMx`** | HCLK / APB | 常规清醒期 1ms 时基节拍源 | 单 `Pending` 位不计数，不能靠它自己数漏拍 |
+
+---
+
+### 5. Step 4 实测验证账本
+
+- **CTest 7/7 全部通过**（新增 `test_s4_tick_delay` **156 passed, 0 failed**，累计 **741 项断言 0 失败**），覆盖早退、`MR_MS_TO_TICKS_AT_LEAST(ms)`、错拍/同拍 FIFO、`0xFFFFFFF0 -> 0x00000010` 32 位跨零回绕、单任务免切栈、高优抢占保 `slice_rem`、同拍唤醒+到期轮转、`sched_lock` 内推进与延迟切栈、带超时等待模拟及 **`I7` 不变式故障注入**。
+- **体积（Cortex-M4 ARMGCC 0 警告）**：`mr_tick.c.obj` = **`text 1232 B` / `data 0 B` / `bss 0 B`**（零新增静态 RAM）。
+- **下一步**：进入 **Step 5（`mr_waitq.c`、`mr_sem.c`、`mr_mq.c` 双向阻塞与 `send_urgent` 紧急插队）**。

@@ -610,9 +610,43 @@ mr_err_t mr_debug_verify_invariants(void) {
         } else if ((running_count != 1u) ||
                    (g_mr_curr_tcb->state != (uint8_t)MR_TASK_STATE_RUNNING)) {
             result = MR_ERR_STATE;
+            goto out;
         }
     } else {
         result = MR_ERR_STATE;
+        goto out;
+    }
+
+    /* I7: Global sorted tick list integrity & modulo-2^32 monotonic ordering. */
+    if ((g_mr_tick_list.prev->next != &g_mr_tick_list) ||
+        (g_mr_tick_list.next->prev != &g_mr_tick_list)) {
+        result = MR_ERR_STATE;
+        goto out;
+    }
+    {
+        const mr_task_t *prev_t = NULL;
+        pos = g_mr_tick_list.next;
+        while (pos != &g_mr_tick_list) {
+            const mr_task_t *t;
+            if ((pos->prev->next != pos) || (pos->next->prev != pos)) {
+                result = MR_ERR_STATE;
+                goto out;
+            }
+            t = MR_CONTAINER_OF(pos, mr_task_t, timer_node);
+            if ((t->magic != MR_TASK_MAGIC_ALIVE) ||
+                (t->state != (uint8_t)MR_TASK_STATE_BLOCKED) ||
+                (t == &s_idle_tcb) ||
+                !task_in_all_list(t)) {
+                result = MR_ERR_STATE;
+                goto out;
+            }
+            if ((prev_t != NULL) && mr_tick_before(t->wake_tick, prev_t->wake_tick)) {
+                result = MR_ERR_STATE;
+                goto out;
+            }
+            prev_t = t;
+            pos = pos->next;
+        }
     }
 
 out:

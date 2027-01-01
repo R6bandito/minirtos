@@ -20,6 +20,7 @@ set(MR_WARN_FLAGS -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wstric
 set(MR_CORE_SOURCES
     src/mr_kernel.c
     src/mr_sched.c
+    src/mr_tick.c
 )
 
 if(MR_PORT STREQUAL "cortex_m4")
@@ -120,4 +121,14 @@ if(MR_PORT STREQUAL "host_test")
     )
     target_compile_options(test_s2c_lifecycle_full PRIVATE ${MR_WARN_FLAGS})
     add_test(NAME test_s2c_lifecycle_full COMMAND test_s2c_lifecycle_full)
+
+    add_executable(test_s4_tick_delay tests/host/test_s4_tick_delay.c)
+    target_link_libraries(test_s4_tick_delay PRIVATE minirtos_audit)
+    target_include_directories(test_s4_tick_delay
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/port/host_test"
+    )
+    target_compile_options(test_s4_tick_delay PRIVATE ${MR_WARN_FLAGS})
+    add_test(NAME test_s4_tick_delay COMMAND test_s4_tick_delay)
 endif()

@@ -99,7 +99,29 @@ mr_task_state_t   mr_task_get_state(const mr_task_t *task);
 mr_err_t          mr_task_check_stack_canary(const mr_task_t *task);
 
 /* ==========================================================================
- * 4. Debug Invariant Audit (MR_CFG_CHECK_LEVEL >= 2)
+ * 4. System Tick & Relative Task Delay (Step 4)
+ * ========================================================================== */
+
+/*
+ * Decoupled system tick heartbeat (safe to call from SysTick_Handler alongside
+ * HAL_IncTick, a hardware timer ISR, LPTIM wake, or host_test loops).
+ * Early-returns safely before kernel reaches MR_KERNEL_STATE_RUNNING.
+ */
+void              mr_tick_isr(void);
+
+/* Return current monotonic 32-bit tick counter (wraps cleanly modulo 2^32). */
+mr_tick_t         mr_tick_get(void);
+
+/*
+ * Block current task for `ticks` ticks (1 .. MR_TICK_MAX_DELAY).
+ * Passing `ticks == 0` delegates to mr_task_yield().
+ * Use MR_MS_TO_TICKS_AT_LEAST(ms) for guaranteed >= ms millisecond sleeps.
+ * Errors: MR_ERR_ISR_CTX, MR_ERR_INVAL, MR_ERR_STATE.
+ */
+mr_err_t          mr_task_delay(mr_tick_t ticks);
+
+/* ==========================================================================
+ * 5. Debug Invariant Audit (MR_CFG_CHECK_LEVEL >= 2)
  * ========================================================================== */
 
 #if (MR_CFG_CHECK_LEVEL >= 2)
