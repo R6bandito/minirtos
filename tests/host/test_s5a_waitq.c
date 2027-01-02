@@ -216,13 +216,49 @@ static void test_skeleton_symbols_link(void) {
 
     memset(&sem, 0, sizeof(sem));
     memset(&mq, 0, sizeof(mq));
-    /* mr_sem implemented in Step 5-B; mr_mq remains a skeleton until Step 5-C. */
+    /* Both mr_sem (5-B) and mr_mq (5-C) are now live implementations. */
     CHECK(mr_sem_init(&sem, 0u, 1u) == MR_OK);
     CHECK(mr_sem_get_count(&sem, &cnt32) == MR_OK);
     CHECK(cnt32 == 0u);
     CHECK(mr_sem_deinit(&sem) == MR_OK);
-    CHECK(mr_mq_init(&mq, buf, sizeof(uint32_t), 4u) == MR_ERR_STATE);
-    CHECK(mr_mq_get_count(&mq, &cnt16) == MR_ERR_STATE);
+    CHECK(mr_mq_init(&mq, buf, sizeof(uint32_t), 4u) == MR_OK);
+    CHECK(mr_mq_get_count(&mq, &cnt16) == MR_OK);
+    CHECK(cnt16 == 0u);
+    CHECK(mr_mq_deinit(&mq) == MR_OK);
+}
+
+static mr_panic_reason_t g_last_panic = MR_PANIC_NONE;
+
+static void panic_capture(mr_panic_reason_t reason, const mr_task_t *fault_task) {
+    (void)fault_task;
+    g_last_panic = reason;
+}
+
+static void test_block_current_null_guard(void) {
+    mr_waitq_t     wq;
+    mr_irq_state_t s;
+    int            obj = 1;
+
+    reset_env();
+    mr_waitq_init(&wq);
+    mr_panic_hook_set(panic_capture);
+    CHECK(mr_kernel_init() == MR_OK);
+    CHECK(mr_task_init(&t_hi, "hi", dummy_task, NULL, 5u, s_hi, sizeof(s_hi), 8u) == MR_OK);
+    CHECK(mr_kernel_start() == MR_OK);
+
+    /* NULL wait_obj must panic immediately instead of corrupting readyq/waitq. */
+    g_last_panic = MR_PANIC_NONE;
+    s = mr_port_irq_save();
+    mr_waitq_block_current(&wq, NULL, 5u);
+    mr_port_irq_restore(s);
+    CHECK(g_last_panic == MR_PANIC_INTERNAL);
+
+    /* NULL wq must also panic immediately. */
+    g_last_panic = MR_PANIC_NONE;
+    s = mr_port_irq_save();
+    mr_waitq_block_current(NULL, &obj, 5u);
+    mr_port_irq_restore(s);
+    CHECK(g_last_panic == MR_PANIC_INTERNAL);
 }
 
 int main(void) {
@@ -230,6 +266,7 @@ int main(void) {
     test_priority_and_fifo_wake_order();
     test_finite_wait_early_wake_and_timeout();
     test_skeleton_symbols_link();
+    test_block_current_null_guard();
 
     printf("test_s5a_waitq: %u passed, %u failed\n", g_pass, g_fail);
     return (g_fail == 0u) ? 0 : 1;

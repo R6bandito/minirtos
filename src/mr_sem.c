@@ -61,16 +61,12 @@ mr_err_t mr_sem_init(mr_sem_t *sem, uint32_t init_count, uint32_t max_count) {
     return MR_OK;
 }
 
-mr_err_t mr_sem_deinit(mr_sem_t *sem)
-{
+mr_err_t mr_sem_deinit(mr_sem_t *sem) {
     mr_irq_state_t state;
-
-    if (mr_port_is_in_isr()) {
+    if (mr_port_is_in_isr()) 
         return MR_ERR_ISR_CTX;
-    }
-    if (sem == NULL) {
+    if (sem == NULL) 
         return MR_ERR_INVAL;
-    }
 
     state = mr_port_irq_save();
     if (sem->magic != MR_SEM_MAGIC_INIT) {
@@ -91,18 +87,15 @@ mr_err_t mr_sem_deinit(mr_sem_t *sem)
     return MR_OK;
 }
 
-mr_err_t mr_sem_take(mr_sem_t *sem, mr_tick_t timeout)
-{
+mr_err_t mr_sem_take(mr_sem_t *sem, mr_tick_t timeout) {
     mr_irq_state_t state;
     mr_task_t     *curr;
     mr_err_t       chk;
 
-    if (mr_port_is_in_isr()) {
+    if (mr_port_is_in_isr()) 
         return MR_ERR_ISR_CTX;
-    }
-    if (sem == NULL) {
+    if (sem == NULL) 
         return MR_ERR_INVAL;
-    }
 
     state = mr_port_irq_save();
     if (sem->magic != MR_SEM_MAGIC_INIT) {
@@ -134,32 +127,24 @@ mr_err_t mr_sem_take(mr_sem_t *sem, mr_tick_t timeout)
     return curr->wait_err;
 }
 
-mr_err_t mr_sem_give(mr_sem_t *sem)
-{
-    if (mr_port_is_in_isr()) {
+mr_err_t mr_sem_give(mr_sem_t *sem) {
+    if (mr_port_is_in_isr()) 
         return MR_ERR_ISR_CTX;
-    }
-    if (sem == NULL) {
+    if (sem == NULL) 
         return MR_ERR_INVAL;
-    }
     return sem_give_core(sem);
 }
 
-mr_err_t mr_sem_give_from_isr(mr_sem_t *sem)
-{
-    if (sem == NULL) {
+mr_err_t mr_sem_give_from_isr(mr_sem_t *sem) {
+    if (sem == NULL) 
         return MR_ERR_INVAL;
-    }
     return sem_give_core(sem);
 }
 
-mr_err_t mr_sem_get_count(const mr_sem_t *sem, uint32_t *out_count)
-{
+mr_err_t mr_sem_get_count(const mr_sem_t *sem, uint32_t *out_count) {
     mr_irq_state_t state;
-
-    if ((sem == NULL) || (out_count == NULL)) {
+    if ((sem == NULL) || (out_count == NULL)) 
         return MR_ERR_INVAL;
-    }
 
     state = mr_port_irq_save();
     if (sem->magic != MR_SEM_MAGIC_INIT) {

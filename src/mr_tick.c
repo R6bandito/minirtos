@@ -29,6 +29,7 @@ static void tick_wake_expired(mr_tick_t now, bool *woke_any) {
         if (task->wait_obj != NULL) {
             mr_list_remove(&task->sched_node);
             task->wait_obj     = NULL;
+            task->wait_msg     = NULL;
             task->wait_err     = MR_ERR_TIMEOUT;
             task->sched_flags &= (uint8_t)(~MR_TF_MQ_URGENT);
         }

@@ -1053,3 +1053,107 @@ mr_port_irq_restore(s);                  /* 开中断 */
   - `mr_waitq.c.obj`：**`text 936 B / data 0 B / bss 0 B`**
   - `mr_sem.c.obj`：**`text 856 B / data 0 B / bss 0 B`**
 - **下一步**：**Step 5-C（实装 `src/mr_mq.c`：双向阻塞背压 + `wait_msg` 直拷 + `head-1` 紧急插队 + 兼任 Mailbox + `I10` 环形队列审计）**。
+
+---
+
+### 5. Code Review 收获：`mr_waitq_block_current()` 的 `wait_obj != NULL` 内部护栏
+
+- **踩坑推演**：若未来新写 IPC 模块误传 `wait_obj == NULL` 且传了有限超时：
+  1. `mr_tick_isr()` 超时唤醒时会误以为是纯 `mr_task_delay()`，**跳过从 `waitq` 摘除 `sched_node`**，却紧接着又把同一个 `sched_node` 硬插进 `g_mr_readyq`，**直接把 `waitq` 与 `readyq` 焊穿成一团麻花**，且返回码错为 `MR_OK`；
+  2. 无限等待时会被 `I4` 判为结构损坏（无 `timer_node` 且 `wait_obj == NULL`）；
+  3. 未来 Step 6 互斥量优先级继承链也会断链。
+- **修复**：在 [mr_waitq.c](../src/mr_waitq.c) 的 `mr_waitq_block_current()` 入口显式拦截 `(wq == NULL) || (wait_obj == NULL)`，当场触发 `mr_panic(MR_PANIC_INTERNAL, curr)`，宁可立刻急停也绝不埋下静默链表损坏（已在 `test_s5a_waitq.c` 补入单测覆盖）。
+
+---
+
+## 第十二篇｜Step 5-C 实录：`mr_mq` 纯值拷贝环形队列、`send_urgent` 逆退插队与用户态 SBO
+
+对应源码：[mr_mq.c](../src/mr_mq.c)、[mr_tick.c](../src/mr_tick.c)、[mr_api.h](../include/mr_api.h)、[test_s5c_mq.c](../tests/host/test_s5c_mq.c)
+
+![Step 5-C 原理图：mr_mq 定长值拷贝环形队列、紧急插队与 SBO 双模解耦](images/s5c_mq_ring_urgent_sbo.png)
+
+---
+
+### 1. 为什么不把“变长内部缓冲池”塞进 `mr_mq`？
+
+- 现有 `mr_mq` 本身就是 **纯值拷贝定长环形缓冲**（发完返回瞬间，发送方原缓冲区即可覆盖复用，绝无读写撕裂）。
+- 若把变长拷贝缓冲池 + 指针/值双模式塞进 `mr_mq`，必然撞上 **回绕碎片、紧急插队无处塞、消费后如何归还**三大坑，等价于在 `minirtos` 里重写一遍 `minibuf`！
+- **三档干净分工**：
+  1. **小数据高频防覆盖**（CAN / 命令 / 传感器）：直接用 `mr_mq` 值拷贝（`36B` 控制块，`O(1)` 零碎片）；
+  2. **大包 / 变长数据**：`mr_mq`（`msg_size = sizeof(void *)` 零拷贝 Mailbox）+ **`minibuf`**；
+  3. **同队列混合小值与大指针**：用户层包一层定长 **`tag + union` 结构体（SBO 小缓冲优化）**，内核一行不用改！
+
+---
+
+### 2. 四大核心机制
+
+1. **`head - 1` `O(1)` 紧急插队**：
+   - `head == 0` 时逆退回 `capacity - 1`；
+   - 数学证明严守不变式 **`I10`**：`((head - 1) + (count + 1)) % cap == (head + count) % cap == tail`。
+2. **满队列阻塞紧急保序（与 `mr_tick.c` 闭环）**：
+   - 队列满时，`mr_mq_send_urgent()` 贴上一次性标签 `MR_TF_MQ_URGENT` 挂进 `send_waitq`；
+   - `mr_mq_recv()` 弹出队头后唤醒高优生产者，读取并撕掉该标签，仍用 `head - 1` 抢占队头（`[10,20,30]` → pop `10` + 唤醒 `99` → **`[99,20,30]`**）；
+   - 若超时退出，`mr_tick_isr()` 同样撕掉 `MR_TF_MQ_URGENT` 并清 `wait_msg = NULL`，彻底杜绝“幽灵插队”。
+3. **`wait_msg` 零中转直拷**：`count == 0` 且 `recv_waitq` 非空时，`send` / `send_urgent`（含 ISR 版本）直接 `memcpy(rx->wait_msg, msg, msg_size)` 唤醒消费者，跳过 ringbuf 写入与再读，`count` 始终保持 `0`。
+4. **独立 `Level 2` 审计 `mr_debug_verify_mq()`（`I10`）**：校验魔数、指针、容量、`(head + count) % capacity == tail` 以及 `count > 0 => recv_waitq 空` / `count < capacity => send_waitq 空` 正交性。
+
+---
+
+### 3. Step 5 完结验证账本
+
+- **CTest 10/10 全部通过**（`0.14s`，累计 **1,070 项断言 0 失败**）：
+  - `test_s5a_waitq`：**73 passed, 0 failed**
+  - `test_s5b_sem`：**97 passed, 0 failed**
+  - `test_s5c_mq`：**159 passed, 0 failed**（含 64 位主机测试修掉 `0xFFFFFFFFu * 2` 溢出条件编译、`I10` 故障注入与幽灵标签回归）
+- **Cortex-M4 体积（0 警告）**：`mr_mq.c.obj` = **`text 1752 B / data 0 B / bss 0 B`**，内核全局固定静态 RAM 仍稳守 **`650 B .bss / 0 B .data`**！
+- **下一步**：进入 Phase 1 最后一个硬核内核原语 —— **Step 6（非递归优先级继承互斥量 `src/mr_mutex.c` + 链式提权 + 动态降权 + `I8/I9` 审计）**！
+
+---
+
+### 4. Step 5-C 源码精读 Q&A：四个最值钱的细节
+
+![Step 5-C 精读图解：阻塞“时空穿越”三行代码与三大源码细节](images/s5c_mq_qa_timeline.png)
+
+1. **`mq_push_head()` 的三元表达式在干嘛？**
+   ```c
+   mq->head = (mq->head == 0u)
+            ? (uint16_t)(mq->capacity - 1u)
+            : (uint16_t)(mq->head - 1u);
+   ```
+   - 等价于 `if (head == 0) head = cap - 1; else head = head - 1;`；
+   - **防无符号下溢**：`uint16_t` 在 `0` 上直接 `- 1` 会变成 `65535` 越界炸飞；环形数组从 `0` 逆时针退一格应绕回最后一格 `capacity - 1`；
+   - 省掉取模除法 `%`，在 Cortex-M4 上仅 1 条极快条件选择指令；显式强转 `(uint16_t)` 守住 `-Wconversion -Werror`。
+
+2. **`recv_waitq` 与 `send_waitq` 双向对称怎么区分？**
+   - **`recv_waitq`**：队列**空**时挂着等消息的消费者 TCB，身上 `rx->wait_msg` 寄放着 **`out_msg`**；此时来 `send` 直接 `memcpy(rx->wait_msg, msg, msg_size)` 一次直拷塞进口袋（绕过 `mq->buf`，`count` 始终为 `0`）。
+   - **`send_waitq`**：队列**满**时挂着等空位的生产者 TCB，身上 `tx->wait_msg` 寄放着 **`msg`**（紧急发送额外贴 `MR_TF_MQ_URGENT` 标签）。
+   - 两条链**永远互斥**：不可能同时非空。
+
+3. **`void *wait_msg` 没带长度，万一调用方传小了怎么办？**
+   - 在 C 语言里，光靠一个 `void *` 物理上不可能自知缓冲区字节数（即使绕道 `mq->buf` 也一样，FreeRTOS `xQueueReceive` / Zephyr `k_msgq_get` / RT-Thread `rt_mq_recv` 均如此），只能靠 **单队列定长契约**（收发双方共用同一结构体 + `MR_MQ_BUF_DEFINE`）保证。
+   - **生命周期 100% 安全**：消费者阻塞卡在 `mr_mq_recv()` 内未返回，栈上 `rx_msg` 存活；直拷完立即清 `rx->wait_msg = NULL`，超时与他删亦会先清标/摘链，绝不摸到悬空指针。
+
+4. **阻塞 API 末尾的“时空穿越”三行代码**：
+   ```c
+   mr_waitq_block_current(&mq->send_waitq, mq, timeout); /* 1. 摘就绪/挂阻塞/悬 PendSV */
+   mr_port_irq_restore(state);                           /* 2. BASEPRI->0 瞬间切走！ */
+   return curr->wait_err;                                /* 3. 醒来 PC 恰好落在这里！ */
+   ```
+   - 在第 2 行 `isb` 执行完毕那一纳秒，`PendSV` 把停在第 3 行的 `PC` 连同寄存器压进旧任务 `PSP` 并切走；
+   - 未来消费者腾位（写 `MR_OK`）或定时器超时（写 `MR_ERR_TIMEOUT`）重新唤醒该任务时，CPU 精准从第 3 行醒来直接返回唤醒原因；
+   - 这也解释了为何 **严禁在硬临界区 `mr_irq_save()` 内调用任何阻塞 API**（外层 `state == 0x50` 不会解禁 `PendSV`）。
+
+---
+
+### 5. Step 5-C 收尾速记：原子槽位交接、零拷贝指针传法与 `deinit` 价值
+
+1. **为什么 `mr_mq_recv()` 里“收完又顺手发”？（原子槽位交接 / 食堂窗口模型）**
+   - 正在跑的是**消费者（我）**，被唤醒的 `tx` 是之前队列满时睡在 `send_waitq` 的**生产者（厨师）**，`tx->wait_msg` 是**厨师端着的那条消息**。
+   - 消费者端走 `head` 空出 1 个槽位后，不在释放临界区让 `tx` 重新抢位（防第三方任务偷槽位），而是**当场把 `tx->wait_msg` 原子补进队列**（按 `MR_TF_MQ_URGENT` 决定 `head - 1` 或 `tail`）并撕标、清 `NULL`、重调度。
+2. **防传错结构体类型（零开销强类型壳）**：通用 `mr_mq` 用 `void *` 擦除类型，业务层可为每条具体队列包 2 行 `static inline` 强类型函数（如 `cmd_mq_send(mq, const cmd_msg_t *, to)`），编译期抓错、0B 额外开销。
+3. **传 128B / 1500B 大包不拷贝 payload（把“4B 指针变量的值”当负载！）**：
+   - `mr_mq_init(&mq, slots, sizeof(void *), cap);`
+   - 发指针变量的**地址 `&p`**（不是 `p`！）：`mr_mq_send(&mq, &p, to);` → 只拷 4B 地址；
+   - 收进 **`&rx_p`**：`mr_mq_recv(&mq, &rx_p, to);` → 接收方解引用原地读取（大包生命周期交给 `minibuf` 等包池管理）；
+   - 若同队列需混传小值与大指针，可采用可选用户态 `tag + union` 信封（无需污染 `mr_mq` 36B 内核）。
+4. **为何保留 `mr_mq_deinit()`？**：常驻全局队列确实不用调它；但动态会话复用借用内存、防已销毁误发（清 `magic = 0` 后返 `MR_ERR_STATE`）与单测收尾都需要它，且不调用时由 `--gc-sections` 自动裁剪（0B RAM）。

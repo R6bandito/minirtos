@@ -154,4 +154,14 @@ if(MR_PORT STREQUAL "host_test")
     )
     target_compile_options(test_s5b_sem PRIVATE ${MR_WARN_FLAGS})
     add_test(NAME test_s5b_sem COMMAND test_s5b_sem)
+
+    add_executable(test_s5c_mq tests/host/test_s5c_mq.c)
+    target_link_libraries(test_s5c_mq PRIVATE minirtos_audit)
+    target_include_directories(test_s5c_mq
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/port/host_test"
+    )
+    target_compile_options(test_s5c_mq PRIVATE ${MR_WARN_FLAGS})
+    add_test(NAME test_s5c_mq COMMAND test_s5c_mq)
 endif()

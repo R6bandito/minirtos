@@ -156,6 +156,7 @@ mr_err_t          mr_mq_get_count(const mr_mq_t *mq, uint16_t *out_count);
 
 #if (MR_CFG_CHECK_LEVEL >= 2)
 mr_err_t          mr_debug_verify_invariants(void);
+mr_err_t          mr_debug_verify_mq(const mr_mq_t *mq);
 #endif
 
 #endif /* MR_API_H */

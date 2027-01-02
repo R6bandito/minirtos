@@ -28,6 +28,11 @@ mr_err_t mr_waitq_prepare_block(mr_tick_t timeout) {
 
 void mr_waitq_block_current(mr_waitq_t *wq, void *wait_obj, mr_tick_t timeout) {
     mr_task_t *curr = g_mr_curr_tcb;
+    if ((wq == NULL) || (wait_obj == NULL)) {
+        mr_panic(MR_PANIC_INTERNAL, curr);
+        return;
+    }
+
     curr->wait_obj = wait_obj;
     curr->wait_err = MR_OK;
 
